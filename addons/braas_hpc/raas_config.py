@@ -270,14 +270,16 @@ async def CreateJob(context, token):
                 # await raas_jobs.CreateJobTask3Dep(context, token, raas_jobs.JobTaskInfo(64, 71, 73), raas_jobs.JobTaskInfo(64, 71, 74), raas_jobs.JobTaskInfo(64, 71, 75), 2, 7)
                 await raas_jobs.CreateJobTask1Dep(context, token, raas_jobs.JobTaskInfo(64, 71, 74), 2, 7)
 
-        elif blender_job_info_new.cluster_type == 'AURORA':    
+        elif blender_job_info_new.cluster_type == 'AURORA':
 
             if 'JOB_CPU' in job_type:
                 # context, token, jobNodes, clusterNodeTypeId, CommandTemplateId, ..., FileTranferMethodId, ClusterId 
-                await raas_jobs.CreateJobTask3Dep(context, token, raas_jobs.JobTaskInfo(32, 81, 80), raas_jobs.JobTaskInfo(32, 81, 81), raas_jobs.JobTaskInfo(32, 81, 82), 2, 8)
+                # await raas_jobs.CreateJobTask3Dep(context, token, raas_jobs.JobTaskInfo(32, 81, 80), raas_jobs.JobTaskInfo(32, 81, 81), raas_jobs.JobTaskInfo(32, 81, 82), 2, 8)
+                await raas_jobs.CreateJobTask1Dep(context, token, raas_jobs.JobTaskInfo(32, 81, 81), 2, 8)
         
             elif 'JOB_GPU' in job_type:
-                await raas_jobs.CreateJobTask3Dep(context, token, raas_jobs.JobTaskInfo(32, 81, 83), raas_jobs.JobTaskInfo(32, 81, 84), raas_jobs.JobTaskInfo(32, 81, 85), 2, 8)
+                # await raas_jobs.CreateJobTask3Dep(context, token, raas_jobs.JobTaskInfo(32, 81, 83), raas_jobs.JobTaskInfo(32, 81, 84), raas_jobs.JobTaskInfo(32, 81, 85), 2, 8)
+                await raas_jobs.CreateJobTask1Dep(context, token, raas_jobs.JobTaskInfo(32, 81, 84), 2, 8)
 
 
         elif blender_job_info_new.cluster_type == 'VISTA':    
@@ -721,9 +723,9 @@ def GetBlenderPatchCommand(preset, url_link):
     #print(extracted_string)  # Output: blender-4.2.0-linux-x64
 
     cmd = ''
-    if preset.cluster_name == "AURORA":
-        lib_so = 'https://code.it4i.cz/raas/blenderphi/-/raw/cycles-v4.5-aurora/bin/cycles/kernels/aurora/libcycles_kernel_oneapi_aot.so'
-        cmd = 'if [ -d ~/blender ] ; then cd ~/blender/lib ; wget -O libcycles_kernel_oneapi_aot.so -q %s ; fi ; ' % lib_so
+    # if preset.cluster_name == "AURORA":
+    #     lib_so = 'https://code.it4i.cz/raas/blenderphi/-/raw/cycles-v4.5-aurora/bin/cycles/kernels/aurora/libcycles_kernel_oneapi_aot.so'
+    #     cmd = 'if [ -d ~/blender ] ; then cd ~/blender/lib ; wget -O libcycles_kernel_oneapi_aot.so -q %s ; fi ; ' % lib_so
     
     return cmd
 
