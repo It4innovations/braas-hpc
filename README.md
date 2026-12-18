@@ -8,9 +8,11 @@ We provide a Python add-on for Blender that can re-formulate a typical user scen
 - **Multiple HPC Cluster Support**: Connect to various supercomputing facilities including:
     - Support of Slurm-based HPC clusters:
         - Support of [Barbora](https://www.it4i.cz/en/infrastructure/barbora) supercomputer
+        - Support of [Barbora NG] (https://www.it4i.cz/en/infrastructure/barbora-ng) supercomputer
         - Support of [Karolina](https://www.it4i.cz/en/infrastructure/karolina) supercomputer
         - Support of [LUMI](https://lumi-supercomputer.eu) supercomputer
         - Support of [Leonardo](https://www.hpc.cineca.it/systems/hardware/leonardo) supercomputer
+        - Support of [JUPITER](https://www.fz-juelich.de/en/jsc/jupiter) supercomputer
         - Support of [MareNostrum 5](https://www.bsc.es/marenostrum/marenostrum-5) supercomputer
         - Support of [Vista](https://tacc.utexas.edu/systems/vista) supercomputer
         - Support of [Frontera](https://tacc.utexas.edu/systems/frontera) supercomputer
@@ -23,6 +25,7 @@ We provide a Python add-on for Blender that can re-formulate a typical user scen
   - Paramiko (Python SSH library)
   - AsyncSSH (Asynchronous SSH)
   - System (SSH installed in the user system)
+  - One-time codes (2FA) at login with Paramiko and AsyncSSH, see [Two-Factor Authentication and One-Time Passcodes](#two-factor-authentication-and-one-time-passcodes)
 
 - **Job Management**: 
   - Submit single image or animation rendering jobs
@@ -45,8 +48,8 @@ We provide a Python add-on for Blender that can re-formulate a typical user scen
 ## Requirements
 
 ### System Requirements
-- **Blender**: Version 4.0.0 or higher
-- **Python**: 3.x (bundled with Blender)
+- **Blender**: Version 5.2 or higher (tested with Blender 5.2 and 5.3)
+- **Python**: 3.13 (bundled with Blender)
 - **Operating System**: Windows, Linux, or macOS
 
 ### HPC Access Requirements
@@ -59,7 +62,8 @@ We provide a Python add-on for Blender that can re-formulate a typical user scen
 The addon requires the following Python packages (can be installed via the addon preferences):
 - `paramiko` - SSH protocol implementation
 - `scp` - Secure file copy functionality
-- `asyncssh` - Asynchronous SSH client/server  
+- `asyncssh` - Asynchronous SSH client/server
+- `blender_asset_tracer` - Packing of .blend files with dependencies and reading frame ranges from .blend files
 
 ## Installation
 
@@ -69,13 +73,13 @@ Download the add-on in zip format: https://github.com/It4innovations/braas-hpc/r
 
 ### Step 2: Install in Blender
 
-1. Open Blender (version 4.0 or higher)
+1. Open Blender (version 5.2 or higher)
 
 2. Go to **Edit → Preferences** (or **Blender → Preferences** on macOS)
 
 3. Select the **Add-ons** tab
 
-4. Click **Install...** button at the top
+4. Open the drop-down menu (**˅**) in the top-right corner and choose **Install from Disk...**
 
 5. Navigate to the `braas_hpc.zip` file and install it
 
@@ -114,7 +118,11 @@ BRaaS-HPC add-on properties can be set in ***Blender Preferences*** menu, see fi
    - **Username**: Your HPC username
    - **SSH Library**: Choose authentication method (AsyncSSH recommended)
    - **Private Key Path**: Path to your SSH private key file
-   - **Private Key Password**: Passphrase for your private key
+   - **Private Key Password**: Passphrase for your private key (or **Password** when **Use Password** is checked)
+   - **Use 2FA**: ask for a one-time code at each new connection (always on for JUPITER, Polaris and Aurora, see [Two-Factor Authentication and One-Time Passcodes](#two-factor-authentication-and-one-time-passcodes))
+   - **Blender Link (optional)**: download link of the Blender build for this cluster; empty uses the common **Link (Blender)**. Needed for clusters with another CPU architecture, e.g. JUPITER (Linux ARM64 build)
+
+   Passwords and key passphrases are kept in memory only until Blender is closed; they are never saved in the Blender preferences (`userpref.blend`). Leave them empty to be asked in a dialog at the first connection. Passwords saved by older versions of the add-on are removed from the preferences automatically.
 
 4. Enable the preset by checking the **Is Enabled** checkbox (after **Find Working Directories**)
 
@@ -138,18 +146,59 @@ BRaaS-HPC add-on properties can be set in ***Blender Preferences*** menu, see fi
    - Default: `https://github.com/It4innovations/braas-hpc.git`
    - Branch: `main`
 
-2. Set the **Link (Blender)** to the Blender version to use on the cluster:
-   - Example: `https://ftp.nluug.nl/pub/graphics/blender/release/Blender4.5/blender-4.5.5-linux-x64.tar.xz`
+2. Set **Scripts remote path**: directory on the cluster where the scripts repository is cloned
+   - Default: `~/braas-hpc` (a plain `~/...` or absolute path whose last directory starts with `braas-hpc`; the directory is replaced on (re)installation)
 
-3. Click **Install scripts and Blender on the cluster(s)** button
+3. Set the **Link (Blender)** to the Blender version to use on the cluster:
+   - Default: `https://ftp.nluug.nl/pub/graphics/blender/release/Blender5.2/blender-5.2.5-linux-x64.tar.xz`
+   - Use the same Blender version on the cluster as on your workstation.
+   - A cluster preset can override it with its own **Blender Link (optional)**, e.g. a Linux ARM64 build of the same Blender version for JUPITER.
 
-4. After successful installation, check the **Manual Installation / Scripts already installed** checkbox
+4. Set **Blender remote path**: directory on the cluster where Blender is installed
+   - Default: `~/blender` (a plain `~/...` or absolute path whose last directory starts with `blender`; the directory is replaced on (re)installation)
+
+5. Click **Install scripts and Blender on the cluster(s)** button. The scripts and Blender are installed on every cluster that has an enabled preset (the first enabled preset of each cluster is used for the connection). The new version is downloaded into a temporary directory first, so a failed download keeps the existing installation.
+
+6. After a successful installation on all clusters, **Scripts already installed** and **Blender already installed** are checked automatically. If you installed the scripts or Blender manually, check these boxes yourself. When both are checked, the button changes to **Update scripts and Blender on the cluster(s)**, which reinstalls both on all enabled clusters.
+
+#### Manual Installation (clusters without internet access on login nodes)
+
+For clusters whose login nodes cannot download files (e.g. MareNostrum 5), the folders `scripts/<cluster>-slurm/` contain `install_from_win32.cmd`. The script downloads Blender and the BRaaS-HPC scripts on a Windows workstation and copies them to the cluster with `scp`. It requires an SSH host alias for the cluster in `%USERPROFILE%\.ssh\config`; the Blender version and the host alias are set at the top of the script.
 
 #### Test Connection
 
 1. Click the **Test Connections** button to verify connectivity to all enabled cluster presets
 
 2. Check the Blender Info Editor or System Console for connection results
+
+#### Server Host Keys
+
+The add-on verifies the SSH host key of each cluster (trust on first use):
+
+- **Paramiko / AsyncSSH**: the host key is accepted at the first connection and stored in `known_hosts` in the add-on configuration directory (`<Blender user config>/braas_hpc/known_hosts`); keys from `~/.ssh/known_hosts` are trusted as well. If the server later presents a different key, the connection is refused. When the cluster administrators announce a new host key, remove the old line for the server from that file.
+- **System**: `ssh`/`scp` run with `StrictHostKeyChecking=accept-new`, i.e. new hosts are added to `~/.ssh/known_hosts` and changed keys are refused.
+
+#### Two-Factor Authentication and One-Time Passcodes
+
+Some clusters ask for a one-time code at every login. The add-on asks for it in the password dialog when it opens a new connection, and keeps the connection open, so the code is needed only once per connection:
+
+| Cluster | Login | Password dialog |
+|---|---|---|
+| JUPITER | SSH key + **JSC TOTP Verification code** | Key passphrase (if any) and the verification code |
+| Polaris, Aurora (ALCF) | **MobilePASS+ passcode** as the password (SSH keys are not accepted) | Only the passcode; it is never remembered, a new one is needed at the next login |
+| Other clusters with **Use 2FA** | Key or password + one-time code | Password / passphrase and the 2FA code |
+
+- For these clusters **Use 2FA** is on automatically. For Polaris and Aurora, **Use Password** is on automatically and a password stored in the preset is ignored.
+- Use the SSH Library **Paramiko** or **AsyncSSH**. Both answer the server prompts: password prompts get the password, other prompts (verification code, token) get the code.
+- The **System** ssh runs without a terminal and cannot ask for a code. With 2FA it runs in batch mode and stops at once with a hint (instead of waiting). On Linux and macOS it can work over a shared connection that you open yourself in a terminal beforehand (OpenSSH `ControlMaster`/`ControlPersist` in `~/.ssh/config`); Windows OpenSSH does not support it.
+- A wrong or already used code is reported as an authentication error; repeat the action and enter a new code.
+
+#### Cluster Notes
+
+- **JUPITER** (Jülich Supercomputing Centre): the compute nodes are ARM (aarch64). Set the preset's **Blender Link (optional)** to a Linux ARM64 build of the same Blender version (the preferences show an error while it is empty). The job scripts are in `scripts/jupiter-slurm`, the partitions are `booster` and `develbooster`, and the working directory is `/p/scratch/<allocation>/<user>`. Check the modules and partitions with `ml avail` and `sinfo` on JUPITER before production use.
+- **Barbora NG**: job scripts in `scripts/barborang-slurm`; the partitions are those of Barbora.
+- **Polaris, Aurora**: PBS clusters, login with the MobilePASS+ passcode (see above).
+- The add-on installs the scripts on the cluster with `git clone` of **Git Repository (Scripts)**; new cluster scripts are available there only after they are pushed to that repository (branch).
 
 
 ## Usage
@@ -195,7 +244,9 @@ See figure below.
 
 #### Step 2: Configure Job Parameters
 
-1. **Job Project**: Enter a descriptive name for your job (max 25 characters)
+1. **Project Name**: Name of the job (max 50 characters)
+   - With **Auto** enabled (default), the name is derived from the name of the rendered .blend file
+   - Characters that are not valid in file names are replaced by `_`
 
 2. **Job Email**: (Optional) Email address for job notifications
 
@@ -204,8 +255,9 @@ See figure below.
    - **Animation**: Render a frame range
 
 4. **File Type**: Select how to package your Blender file:
-   - **Packed .blend file**: All textures and dependencies packed into one file (recommended)
-   - **Sources in directory**: Separate .blend file with external dependencies
+   - **Packed .blend file**: The currently open scene is saved and packed with all textures and dependencies (recommended)
+   - **Sources in directory**: Select a directory with a .blend file and its external dependencies; the whole directory is uploaded
+   - **Source in .blend file**: Select a single .blend file that is uploaded as it is (e.g. a file whose dependencies are already available on the cluster)
 
 5. **Walltime [minutes]**: Maximum time for the job to run (1-2880 minutes)
    - Set this based on your scene complexity
@@ -217,9 +269,10 @@ See figure below.
 - The current frame (`frame_current`) will be rendered
 
 **For Animation Rendering:**
-- **Max Jobs**: Maximum number of parallel rendering tasks (1-10000)
+- **Frame Auto Detect**: (Enabled by default) Takes the frame range from the scene that is rendered: from the open scene for *Packed .blend file*, or from the selected .blend file for the other file types. Disable it to enter the range manually.
 - **Frame Start**: First frame to render
 - **Frame End**: Last frame to render
+- **Chunk Size**: Number of frames rendered by one job/node (1-10000). The number of jobs/nodes (**Jobs/Nodes**) is computed from the frame range and the chunk size.
 - **Job Arrays**: (Optional) Custom frame array specification
   - Example: `1-100:10` renders frames 1, 11, 21, ..., 91
   - Leave empty for automatic frame distribution
@@ -286,15 +339,22 @@ See figure below.
 
 ### Managing Jobs
 
-- **Refresh Status**: Click **List Jobs** again to update job states
+- **Refresh Status**: Click **List Jobs** again to update job states. On Slurm clusters, the states of jobs that are not finished yet (queued, running, completing, ...) are read again from the scheduler (`sacct`), so cancelled, failed or killed jobs no longer stay shown as QUEUED or RUNNING.
 - **Filter Jobs**: Use the search box above the job list to filter by name
 - **Abort Operation**: If an operation is stuck, click the **Cancel** button (X icon) next to the progress bar
+
+### Notes
+
+- The render scripts on the cluster always run the Blender compositor on the CPU (`scene.render.compositor_device = 'CPU'`). Blender 5.2+ crashes on cluster nodes when the GPU compositor is used in background mode.
+- CPU jobs force Cycles to render on the CPU; GPU jobs enable only the GPU devices of the cluster (CUDA, HIP or oneAPI/SYCL).
+- LUMI GPU jobs load `LUMI/25.03`, `partition/G`, `rocm/6.3.4`, `PrgEnv-gnu/8.6.0` and `craype-accel-amd-gfx90a`.
+- All values passed to the remote shell (paths, project names, e-mail, job arrays) are quoted. Custom job arrays accept only the scheduler syntax, e.g. `1-10`, `1,3,5-7` or `0-15:4`.
 
 
 # Usage & User Projects
 - **Chora** by Gaia Radić: [Aksioma](https://aksioma.org/chora), [GaiaRadic](https://www.gaiaradic.com/chora)
 - **Dejvický kampus** by Michal Faltýnek: [Akademik](https://www.vsb.cz/magazin/cs/detail-novinky/?reportId=49300)
-- **Holograms**: [Youtube](https://www.youtube.com/watch?v=PKPoO_0nNYA), [GitLab (private project)](https://code.it4i.cz/svo0120/holograms)
+- **Holograms**: [Youtube](https://www.youtube.com/watch?v=PKPoO_0nNYA)
 - **InfraLab Portfolio**: [IT4I](https://www.it4i.cz/en/infrastructure/visualization-and-virtual-reality-labs/examples-of-our-visualizations)
 - **InnovAIte Slovakia: Illuminating Pathways for AI‑Driven Breakthroughs**: [InnovAIte](https://innovaite.sk/)
 - **Massively parallel implementation of algorithms for computer graphics**: PhD Thesis by Milan Jaroš
@@ -309,7 +369,7 @@ See figure below.
 
 
 # License
-This software is licensed under the terms of the [GNU General Public License](https://github.com/It4innovations/braas-hpc/blob/main/LICENSE).
+This software is licensed under the terms of the [GNU General Public License v3.0 or later](https://github.com/It4innovations/braas-hpc/blob/main/LICENSE) (GPL-3.0-or-later). `addons/braas_hpc/async_loop.py` is derived from the Blender Cloud add-on (© Blender Foundation) and is licensed under GPL-2.0-or-later.
 
 
 # Acknowledgement
@@ -317,3 +377,6 @@ This work was supported by the Ministry of Education, Youth and Sports of the Cz
 
 This work was supported by the SPACE project. This project has received funding from the European High- Performance Computing Joint Undertaking (JU) under grant agreement No 101093441. This project has received funding from the Ministry of Education, Youth and Sports of the Czech Republic (ID: MC2304).
 
+
+# Development
+AI agent harnesses were used for selected development, testing, and optimization tasks.

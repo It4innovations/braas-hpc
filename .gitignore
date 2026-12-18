@@ -152,3 +152,16 @@ cython_debug/
 #.idea/
 *.xz
 *.zip
+
+# temp
+temp/
+
+# Editors, OS and Blender backup files
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+*.blend1
+*.blend@

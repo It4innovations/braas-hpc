@@ -1,0 +1,8 @@
+# Scripts that run on the Linux clusters: always LF, also in a Windows checkout
+# (bash fails on CR characters).
+*.sh text eol=lf
+*.patch text eol=lf
+scripts/**/*.py text eol=lf
+
+# Windows installers (install_from_win32.cmd)
+*.cmd text eol=crlf

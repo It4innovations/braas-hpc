@@ -2,7 +2,7 @@
 #
 #  This program is free software; you can redistribute it and/or
 #  modify it under the terms of the GNU General Public License
-#  as published by the Free Software Foundation; either version 2
+#  as published by the Free Software Foundation; either version 3
 #  of the License, or (at your option) any later version.
 #
 #  This program is distributed in the hope that it will be useful,
@@ -11,12 +11,19 @@
 #  GNU General Public License for more details.
 #
 #  You should have received a copy of the GNU General Public License
-#  along with this program; if not, write to the Free Software Foundation,
-#  Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
+#  along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 # ##### END GPL LICENSE BLOCK #####
 
 # (c) IT4Innovations, VSB-TUO
+
+"""Add-on preferences of BRaaS-HPC.
+
+Contains the AddonPreferences class with the cluster presets (one preset per
+cluster/project/account), operators for installing the Python dependencies,
+installing the helper scripts and Blender on the clusters, finding the remote
+working directories, testing SSH connections and generating/uploading SSH keys.
+"""
 
 import importlib
 import sys
@@ -25,15 +32,13 @@ from collections import namedtuple
 import functools
 import logging
 import os.path
+import re
 import tempfile
-
-import datetime
-import typing
+import uuid
 
 import bpy
-from bpy.types import AddonPreferences, Operator, WindowManager, Scene, PropertyGroup
-from bpy.props import StringProperty, EnumProperty, PointerProperty, BoolProperty, IntProperty
-import rna_prop_ui
+from bpy.types import AddonPreferences, Operator
+from bpy.props import StringProperty, EnumProperty, BoolProperty
 
 from . import async_loop
 from . import raas_server
@@ -45,43 +50,158 @@ ADDON_NAME = 'braas_hpc'
 log = logging.getLogger(__name__)
 
 
+##################################################
+# Secrets (passwords and key passphrases)
+#
+# Secrets are kept in memory for the running Blender session only and are
+# never written to userpref.blend: the secret properties use get/set callbacks
+# backed by _SESSION_SECRETS instead of stored values. A cluster preset is
+# identified by its hidden, persistent ``secret_id``.
+##################################################
+
+_SESSION_SECRETS = {}
+
+SECRET_NOTE = 'Passwords and passphrases are kept only until Blender is closed (never saved)'
+
+
+def _secret_owner(owner, create):
+    """Return the key of the secret owner (a cluster preset or the preferences)."""
+    if not hasattr(owner, 'secret_id'):
+        return 'preferences'
+    if not owner.secret_id and create:
+        owner.secret_id = uuid.uuid4().hex
+    return owner.secret_id or None
+
+
+def SecretProperty(name, label, description=''):
+    """A password StringProperty whose value lives only in memory (see above)."""
+
+    def get_secret(self):
+        owner = _secret_owner(self, create=False)
+        return _SESSION_SECRETS.get((owner, name), '') if owner else ''
+
+    def set_secret(self, value):
+        owner = _secret_owner(self, create=True)
+        if value:
+            _SESSION_SECRETS[(owner, name)] = value
+        else:
+            _SESSION_SECRETS.pop((owner, name), None)
+
+    return StringProperty(
+        name=label,
+        description=(description + '. ' if description else '') + 'Kept in memory only, never saved',
+        subtype='PASSWORD',
+        get=get_secret,
+        set=set_secret,
+    )
+
+
+# (owner kind, property name) of all secret properties
+_PRESET_SECRETS = ('raas_da_password', 'raas_private_key_password')
+_PREFERENCES_SECRETS = ('raas_password', 'raas_gen_password')
+
+
+def _take_legacy_preferences_secrets():
+    """Read and clear the secrets saved in the add-on preferences by older versions.
+
+    The stored values of the get/set properties are not accessible through
+    RaasPreferences, so a temporary AddonPreferences class with ordinary
+    properties of the same names is registered first. Must be called before
+    RaasPreferences is registered. Returns {name: value} of the found secrets.
+    """
+    class LegacyPreferences(AddonPreferences):
+        bl_idname = ADDON_NAME
+        raas_password: StringProperty() # type: ignore
+        raas_gen_password: StringProperty() # type: ignore
+
+    found = {}
+    addon = bpy.context.preferences.addons.get(ADDON_NAME)
+    if addon is None:
+        return found
+
+    bpy.utils.register_class(LegacyPreferences)
+    try:
+        prefs = addon.preferences
+        for name in _PREFERENCES_SECRETS:
+            value = getattr(prefs, name, '')
+            if value:
+                found[name] = value
+                setattr(prefs, name, '')  # the saved value is cleared
+    finally:
+        bpy.utils.unregister_class(LegacyPreferences)
+    return found
+
+
+def _remove_stored_secrets(legacy_preferences_secrets=None):
+    """Move secrets saved by older add-on versions from userpref.blend into memory.
+
+    Older versions stored the secret properties as ordinary IDProperties.
+    Those of the cluster presets are deleted here, those of the preferences
+    were already cleared by _take_legacy_preferences_secrets(). The
+    preferences are then marked as modified, so the next save of the
+    preferences no longer contains them.
+    """
+    prefs = preferences()
+    removed = False
+
+    for name, value in (legacy_preferences_secrets or {}).items():
+        setattr(prefs, name, value)
+        removed = True
+
+    for preset in prefs.cluster_presets:
+        for name in _PRESET_SECRETS:
+            if name in preset.keys():
+                value = preset.get(name)
+                del preset[name]
+                if isinstance(value, str) and value:
+                    setattr(preset, name, value)
+                removed = True
+
+    if removed:
+        bpy.context.preferences.is_dirty = True
+        log.info('Removed saved passwords from the preferences (they are kept in memory only)')
+
+
 @functools.lru_cache()
 def factor(factor: float) -> dict:
-    """Construct keyword argument for UILayout.split().
-
-    On Blender 2.8 this returns {'factor': factor}, and on earlier Blenders it returns
-    {'percentage': factor}.
-    """
-    if bpy.app.version < (2, 80, 0):
-        return {'percentage': factor}
+    """Construct the keyword argument for UILayout.split(), i.e. {'factor': factor}."""
     return {'factor': factor}
 
 ##################################################
 
 
 def show_message_box(message="", title="BRaaS-HPC", icon='INFO'):
+    """Show a popup with a single-line message.
+
+    Without a window (background mode, e.g. scripted use) a popup would crash
+    Blender, so the message is printed instead.
+    """
+
+    wm = bpy.context.window_manager
+    if bpy.app.background or wm is None or len(wm.windows) == 0:
+        print("%s: %s: %s" % (title, icon, message))
+        return
 
     def draw(self, context):
         self.layout.label(text=message)
 
-    bpy.context.window_manager.popup_menu(draw, title=title, icon=icon)
+    wm.popup_menu(draw, title=title, icon=icon)
 
 
 ##################################################
 
+# Python packages installed into Blender's Python by "Install dependencies".
+# module: import name, package: pip package name, name: global name (None = module).
 Dependency = namedtuple("Dependency", ["module", "package", "name"])
 python_dependencies = (Dependency(module="paramiko", package="paramiko", name=None),
                        Dependency(module="scp", package="scp", name=None),
                        Dependency(module="asyncssh", package="asyncssh", name=None),
+                       Dependency(module="blender_asset_tracer", package="blender_asset_tracer", name=None),
                        )
-                    #    Dependency(module="blender_asset_tracer",
-                    #               package="blender_asset_tracer", name=None),
-
-
-internal_dependencies = []
 
 
 def import_module(module_name, global_name=None, reload=True):
+    """Import (or reload) a module and store it in this module's globals."""
     if global_name is None:
         global_name = module_name
 
@@ -94,11 +214,9 @@ def import_module(module_name, global_name=None, reload=True):
 
 
 def install_pip():
+    """Make sure pip is available in Blender's Python and upgrade it."""
     try:
-        if bpy.app.version < (2, 90, 0):
-            python_exe = bpy.app.binary_path_python
-        else:
-            python_exe = sys.executable
+        python_exe = sys.executable
 
         # Check if pip is already installed
         subprocess.run([python_exe, "-m", "pip", "--version"], check=True)
@@ -115,6 +233,7 @@ def install_pip():
 
 
 def install_and_import_module(module_name, package_name=None, global_name=None):
+    """Install a package with pip (outside the user site-packages) and import it."""
     if package_name is None:
         package_name = module_name
 
@@ -125,10 +244,7 @@ def install_and_import_module(module_name, package_name=None, global_name=None):
     environ_copy = dict(os.environ)
     environ_copy["PYTHONNOUSERSITE"] = "1"
 
-    if bpy.app.version < (2, 90, 0):
-        python_exe = bpy.app.binary_path_python
-    else:
-        python_exe = sys.executable
+    python_exe = sys.executable
 
     subprocess.run([python_exe, "-m", "pip", "install",
                    package_name], check=True, env=environ_copy)
@@ -140,7 +256,7 @@ def install_and_import_module(module_name, package_name=None, global_name=None):
 
 
 def _paramiko_generate_ssh_key(private_filepath, public_filepath, password):
-
+    """Generate an RSA key pair; the private key is encrypted with password."""
     import paramiko
     key = paramiko.RSAKey.generate(2048)
     key.write_private_key_file(private_filepath, password)
@@ -148,8 +264,6 @@ def _paramiko_generate_ssh_key(private_filepath, public_filepath, password):
     public_key = "%s %s" % (key.get_name(), key.get_base64())
     with open(public_filepath, "w") as f:
         f.write(public_key)
-
-    f.close()
 
 
 class RAAS_OT_generate_sshkey(Operator):
@@ -221,186 +335,108 @@ class RAAS_OT_upload_sshkey(Operator):
         return {"FINISHED"}
 
 
-# class RAAS_OT_setup_sshkey(Operator):
-#     bl_idname = 'raas.setup_sshkey'
-#     bl_label = 'Setup'
-#     bl_description = ("Setup")
-
-#     def execute(self, context):
-#         try:
-#             pref = preferences()
-
-#             if not pref.check_valid_settings_gen():
-#                 return {"CANCELLED"}
-
-#             pref.raas_da_username = pref.raas_gen_username
-#             pref.raas_private_key_path = pref.raas_gen_private_key_path
-#             pref.raas_private_key_password = pref.raas_gen_password
-#             pref.raas_pid = pref.raas_gen_pid
-#             pref.raas_project_group = pref.raas_da_username
-
-#             # TODO
-#             if not pref.check_valid_settings(type='PROJECT_DIR'):
-#                 return {"CANCELLED"}
-
-#             cmd = raas_jobs.CmdGetPidDir(pref.raas_pid.upper())
-#             if len(cmd) > 0:
-#                 server = raas_config.GetDAServer(context)
-#                 res = raas_connection.ssh_command_sync(server, cmd)
-#                 pref.raas_pid_dir = res.strip()
-
-#         except Exception as e:
-#             import traceback
-#             traceback.print_exc()
-
-#             self.report({'ERROR'}, "Problem with %s: %s: %s" %
-#                         (self.bl_label, e.__class__, e))
-#             return {"CANCELLED"}
-
-#         self.report({'INFO'}, "'%s' finished" % (self.bl_label))
-#         return {"FINISHED"}
-
-
-# class RAAS_OT_find_pid_dir(Operator):
-#     bl_idname = 'raas.find_pid_dir'
-#     bl_label = 'Find Project Dir'
-#     bl_description = ("Find Project Dir")
-
-#     def execute(self, context):
-#         # success = True
-
-#         for cl in raas_config.Cluster_items:
-#             try:
-#                 if not preferences().check_valid_settings(type='PROJECT_DIR'):
-#                     return {"CANCELLED"}
-
-#                 cmd = raas_jobs.CmdGetPidDir(preferences().raas_pid.upper())
-#                 if len(cmd) > 0:
-#                     # server = raas_config.GetDAServer(context)
-#                     server = raas_config.GetServerFromType(cl[0])
-#                     res = raas_connection.ssh_command_sync(server, cmd)
-#                     preferences().raas_pid_dir = res.strip()
-
-#                     break
-
-#             except Exception as e:
-#                 import traceback
-#                 traceback.print_exc()
-
-#                 self.report({'ERROR'}, "Problem with %s: %s: %s" %
-#                             (self.bl_label, e.__class__, e))
-#                 # return {"CANCELLED"}
-#                 # success = False
-
-#         self.report({'INFO'}, "'%s' finished" % (self.bl_label))
-#         return {"FINISHED"}
-
-
 class RAAS_OT_install_scripts(Operator):
+    """Clone the scripts repository and install Blender on all enabled clusters.
+
+    Every cluster with at least one enabled preset is installed once, using
+    its first enabled preset for the SSH connection. The "installed" flags
+    are set only when all clusters succeeded. With ``update`` (the Update
+    button) the scripts and Blender are reinstalled even if already installed.
+    """
     bl_idname = 'raas.install_scripts'
     bl_label = 'Install scripts on the cluster'
-    bl_description = ("Install scripts")
+    bl_description = ("Install (or update) the scripts and Blender on all enabled clusters")
+
+    update: BoolProperty(
+        name='Update',
+        description='Reinstall the scripts and Blender even if they are already installed',
+        default=False,
+        options={'SKIP_SAVE'}
+    ) # type: ignore
 
     def execute(self, context):
-        for cl in raas_config.Cluster_items:
+        prefs = preferences()
+        functions = context.scene.raas_config_functions
+
+        # First enabled preset of each cluster
+        presets = {}
+        for p in prefs.cluster_presets:
+            if p.is_enabled and p.cluster_name not in presets:
+                presets[p.cluster_name] = p
+
+        if not presets:
+            self.report({'ERROR'}, "No enabled cluster preset")
+            return {"CANCELLED"}
+
+        for p in presets.values():
+            if not prefs.check_valid_settings(p, type='INSTALL_SCRIPTS'):
+                return {"CANCELLED"}
+
+        install_scripts = self.update or not prefs.raas_scripts_installed
+        install_blender = self.update or not prefs.raas_blender_installed
+
+        for cluster_name, p in presets.items():
             try:
-                #presets_tuples = [(p.cluster_name, p.is_enabled) for p in preferences().cluster_presets] 
+                server = functions.call_get_server_from_type(cluster_name)
 
-                for p in preferences().cluster_presets:
-                    if p.cluster_name == cl[0] and p.is_enabled and preferences().raas_scripts_installed == False:
-                        # TODO: MJ
-                        if not preferences().check_valid_settings(p, type='INSTALL_SCRIPTS'):
-                            return {"CANCELLED"}
-                                        
-                        # Install scripts
-                        self.report({'INFO'}, "Install scripts on '%s'" % (cl[0]))
-                        #cmd = raas_config.GetGitAddonCommand(preferences().raas_scripts_repository, preferences().raas_scripts_repository_branch)
-                        cmd = context.scene.raas_config_functions.call_get_git_addon_command(preferences().raas_scripts_repository, preferences().raas_scripts_repository_branch)
-                        if len(cmd) > 0:
-                            #server = raas_config.GetServerFromType(cl[0])
-                            server = context.scene.raas_config_functions.call_get_server_from_type(cl[0])
-                            raas_connection.ssh_command_sync(server, cmd, p)
+                if install_scripts:
+                    # git clone into raas_scripts_remote_path
+                    self.report({'INFO'}, "Install scripts on '%s'" % cluster_name)
+                    cmd = functions.call_get_git_addon_command(prefs.raas_scripts_repository, prefs.raas_scripts_repository_branch, prefs.raas_scripts_remote_path)
+                    if len(cmd) > 0:
+                        raas_connection.ssh_command_sync(server, cmd, p)
 
-                            #preferences().raas_scripts_installed = True
+                if install_blender:
+                    # Download and unpack Blender into raas_blender_remote_path
+                    self.report({'INFO'}, "Install Blender on '%s'" % cluster_name)
+                    blender_link = blender_link_for_preset(p, prefs)
+                    cmd = functions.call_get_blender_install_command(p, blender_link, prefs.raas_blender_remote_path)
+                    if len(cmd) > 0:
+                        raas_connection.ssh_command_sync(server, cmd, p)
 
-                        # Install Blender
-                        self.report({'INFO'}, "Install Blender on '%s'" % (cl[0]))
-                        # cmd = raas_config.GetBlenderInstallCommand(p, preferences().raas_blender_link)
-                        cmd = context.scene.raas_config_functions.call_get_blender_install_command(p, preferences().raas_blender_link)
-                        if len(cmd) > 0:
-                            #server = raas_config.GetServerFromType(cl[0])
-                            server = context.scene.raas_config_functions.call_get_server_from_type(cl[0])
-                            raas_connection.ssh_command_sync(server, cmd, p)
-
-                            #preferences().raas_blender_installed = True
-
-                        # Apply patches
-                        self.report({'INFO'}, "Apply patches on '%s'" % (cl[0]))
-                        # cmd = raas_config.GetBlenderPatchCommand(p, preferences().raas_blender_link)
-                        cmd = context.scene.raas_config_functions.call_get_blender_patch_command(p, preferences().raas_blender_link)
-                        if len(cmd) > 0:
-                            #server = raas_config.GetServerFromType(cl[0])
-                            server = context.scene.raas_config_functions.call_get_server_from_type(cl[0])
-                            raas_connection.ssh_command_sync(server, cmd, p)                            
-
-                        preferences().raas_scripts_installed = True
-
-                        break
+                    # Cluster-specific patches (if any)
+                    cmd = functions.call_get_blender_patch_command(p, blender_link, prefs.raas_blender_remote_path)
+                    if len(cmd) > 0:
+                        self.report({'INFO'}, "Apply patches on '%s'" % cluster_name)
+                        raas_connection.ssh_command_sync(server, cmd, p)
 
             except Exception as e:
                 import traceback
                 traceback.print_exc()
 
-                self.report({'ERROR'}, "Problem with %s: %s: %s" %
-                            (self.bl_label, e.__class__, e))
+                self.report({'ERROR'}, "Problem with %s on '%s': %s: %s" %
+                            (self.bl_label, cluster_name, e.__class__, e))
                 self.report({'ERROR'}, "Scripts could not be installed.")
                 return {"CANCELLED"}
 
-        self.report({'INFO'}, "'%s' finished" % (self.bl_label))
+        if install_scripts:
+            prefs.raas_scripts_installed = True
+        if install_blender:
+            prefs.raas_blender_installed = True
+
+        self.report({'INFO'}, "'%s' finished (%s)" % (self.bl_label, ', '.join(presets.keys())))
         return {"FINISHED"}
-    
-# class RAAS_OT_install_blender(Operator):
-#     bl_idname = 'raas.install_blender'
-#     bl_label = 'Install Blender on the cluster'
-#     bl_description = ("Install Blender")
-
-#     def execute(self, context):
-#         for cl in raas_config.Cluster_items:
-#             try:
-#                 # presets_tuples = [(p.cluster_name, p.is_enabled) for p in preferences().cluster_presets] 
-#                 # if not preferences().check_valid_settings(cl, type='INSTALL_BLENDER'):
-#                 #     return {"CANCELLED"}
-
-#                 for p in preferences().cluster_presets:
-#                     #if (cl[0], True) in presets_tuples:
-#                     if p.cluster_name == cl[0] and p.is_enabled:
-#                         # TODO: MJ
-#                         if not preferences().check_valid_settings(p, type='INSTALL_SCRIPTS'):
-#                             return {"CANCELLED"}
-                                                                 
-#                         self.report({'INFO'}, "Install Blender on '%s'" % (cl[0]))
-
-#                         cmd = raas_config.GetBlenderInstallCommand(preferences().raas_blender_link)
-#                         if len(cmd) > 0:
-#                             server = raas_config.GetServerFromType(cl[0])
-#                             raas_connection.ssh_command_sync(server, cmd, p)
-
-#                             preferences().raas_blender_installed = True
-#                         break
-
-#             except Exception as e:
-#                 import traceback
-#                 traceback.print_exc()
-
-#                 self.report({'ERROR'}, "Problem with %s: %s: %s" %
-#                             (self.bl_label, e.__class__, e))
-#                 self.report({'ERROR'}, "Blender could not be installed.")
-#                 return {"CANCELLED"}
-
-#         self.report({'INFO'}, "'%s' finished" % (self.bl_label))
-#         return {"FINISHED"}    
 
 ##################################################################
+
+
+def _install_dependencies(operator):
+    """Install/upgrade pip and all python_dependencies (shared by install/update)."""
+    try:
+        install_pip()
+        for dependency in python_dependencies:
+            install_and_import_module(module_name=dependency.module,
+                                      package_name=dependency.package,
+                                      global_name=dependency.name)
+
+    except (subprocess.CalledProcessError, ImportError) as err:
+        operator.report({"ERROR"}, str(err))
+        return {"CANCELLED"}
+
+    preferences().dependencies_installed = True
+
+    operator.report({'INFO'}, "'%s' finished" % (operator.bl_label))
+    return {"FINISHED"}
 
 
 class RAAS_OT_install_dependencies(Operator):
@@ -411,28 +447,7 @@ class RAAS_OT_install_dependencies(Operator):
                       "elevated permissions in order to install the package")
 
     def execute(self, context):
-        try:
-            install_pip()
-            for dependency in python_dependencies:
-                install_and_import_module(module_name=dependency.module,
-                                          package_name=dependency.package,
-                                          global_name=dependency.name)
-
-            # enable_internal_addons()
-            # install_external_addons()
-
-        except (subprocess.CalledProcessError, ImportError) as err:
-            self.report({"ERROR"}, str(err))
-            return {"CANCELLED"}
-
-        preferences().dependencies_installed = True
-
-        # Register the panels, operators, etc. since dependencies are installed
-        # from . import sim_scene
-        # sim_scene.register()
-
-        self.report({'INFO'}, "'%s' finished" % (self.bl_label))
-        return {"FINISHED"}
+        return _install_dependencies(self)
 
 
 class RAAS_OT_update_dependencies(Operator):
@@ -443,29 +458,10 @@ class RAAS_OT_update_dependencies(Operator):
                       "elevated permissions in order to install the package")
 
     def execute(self, context):
-        try:
-            install_pip()
-            for dependency in python_dependencies:
-                install_and_import_module(module_name=dependency.module,
-                                          package_name=dependency.package,
-                                          global_name=dependency.name)
+        return _install_dependencies(self)
 
-            # enable_internal_addons()
-            # install_external_addons()
-
-        except (subprocess.CalledProcessError, ImportError) as err:
-            self.report({"ERROR"}, str(err))
-            return {"CANCELLED"}
-
-        preferences().dependencies_installed = True
-
-        # Register the panels, operators, etc. since dependencies are installed
-        # from . import sim_scene
-        # sim_scene.register()
-
-        self.report({'INFO'}, "'%s' finished" % (self.bl_label))
-        return {"FINISHED"}
 ##################################################
+
 
 class RAAS_OT_NewClusterPreset(bpy.types.Operator):
     """Create a new cluster preset"""
@@ -473,34 +469,36 @@ class RAAS_OT_NewClusterPreset(bpy.types.Operator):
     bl_label = "Add a new cluster"
 
     def draw(self, context):
-        layout = self.layout
-
+        pass  # nothing to draw (suppresses the automatic properties UI)
 
     def execute(self, context):
         addonprefs = preferences()
         addonprefs.cluster_presets.add()  # New preset
 
         return {'FINISHED'}
-    
+
+
 class RAAS_OT_RemoveClusterPreset(bpy.types.Operator):
     """Removes a cluster preset"""
     bl_idname = "pref.removecluster"
     bl_label = ""
-    
+
     index: bpy.props.IntProperty()
 
     def draw(self, context):
-        layout = self.layout
-
+        pass  # nothing to draw (suppresses the automatic properties UI)
 
     def execute(self, context):
         addonprefs = preferences()
         addonprefs.cluster_presets.remove(self.index)  # Remove this preset
 
         return {'FINISHED'}
-    
+
+
 def cluster_partition_settings_callback(self, context):
     """Returns a list partitions dynamically based on the cluster selected.
+
+    Looks up raas_config.<Cluster>_partitions, e.g. raas_config.Barbora_partitions.
 
     Returns:
         _list_: _A list of cluster partitions._
@@ -510,8 +508,14 @@ def cluster_partition_settings_callback(self, context):
         return []
     else:
         return getattr(raas_config, "%s_partitions" % self.cluster_name.capitalize())
-    
-    
+
+
+def blender_link_for_preset(preset, prefs):
+    """Blender archive link used for a cluster preset: its own link, else the common one."""
+    link = (getattr(preset, 'raas_blender_link', '') or '').strip()
+    return link or prefs.raas_blender_link
+
+
 class ClusterPresets(bpy.types.PropertyGroup):
     """
         A property group of cluster presets. Each presets has the following properties:
@@ -546,7 +550,7 @@ class ClusterPresets(bpy.types.PropertyGroup):
         description="This settings is active",
         default=True
     ) # type: ignore
-    
+
     working_dir: StringProperty(
         name='Project Dir',
         description='The PROJECT data storage is a central storage for projects/users data on IT4Innovations, e.g. /mnt/projX/OPEN-XX-XX, /mnt/projX/DD-XX-XX',
@@ -558,11 +562,7 @@ class ClusterPresets(bpy.types.PropertyGroup):
         default=''
     ) # type: ignore
 
-    raas_da_password: StringProperty(
-        name='Password',
-        default='',
-        subtype='PASSWORD'
-    ) # type: ignore
+    raas_da_password: SecretProperty('raas_da_password', 'Password') # type: ignore
 
     raas_da_use_password: bpy.props.BoolProperty(
         name="Use Password",
@@ -574,23 +574,33 @@ class ClusterPresets(bpy.types.PropertyGroup):
         description='Private Key Path',
         subtype='FILE_PATH',
         default=''
-    ) # type: ignore 
-
-    raas_private_key_password: StringProperty(
-        name='Key Passphrase',
-        default='',
-        subtype='PASSWORD'
     ) # type: ignore
+
+    raas_private_key_password: SecretProperty('raas_private_key_password', 'Key Passphrase') # type: ignore
 
     raas_use_2FA: bpy.props.BoolProperty(
         name="Use 2FA",
         default=False
-    ) # type: ignore    
+    ) # type: ignore
 
     raas_ssh_library: EnumProperty(
         name='SSH Library',
         items=raas_config.ssh_library_items
-    ) # type: ignore    
+    ) # type: ignore
+
+    raas_blender_link: StringProperty(
+        name='Blender Link',
+        description='Optional link to the Blender archive (.tar.xz) for this cluster, e.g. a Linux ARM64 (aarch64) '
+                    'build for JUPITER. Empty: the Blender link of "Install scripts and Blender" is used',
+        default=''
+    ) # type: ignore
+
+    # Persistent random ID of the preset; key of its in-memory secrets.
+    secret_id: StringProperty(
+        default='',
+        options={'HIDDEN'}
+    ) # type: ignore
+
 
 class RAAS_OT_find_working_dir(Operator):
     """
@@ -601,7 +611,7 @@ class RAAS_OT_find_working_dir(Operator):
     bl_description = ("Find")
 
     def execute(self, context):
-        try:            
+        try:
             # Get the cluster presets
             addonprefs = preferences()
             for preset in addonprefs.cluster_presets:
@@ -609,15 +619,7 @@ class RAAS_OT_find_working_dir(Operator):
                     return {"CANCELLED"}
 
                 if preset.allocation_name != "" and len(preset.working_dir) == 0:
-                    #raas_config.SetPidDir(preset)  # sets the working_dir in the preset
                     context.scene.raas_config_functions.call_set_pid_dir(preset)  # sets the working_dir in the preset
-
-                # # Test connection
-                # if preset.is_enabled:
-                #     server = raas_config.GetServerFromType(preset.cluster_name.upper())
-                #     cmd = 'hostname'
-                #     res = raas_connection.ssh_command_sync(server, cmd, preset)
-                #     print("Test connection to %s: %s" % (preset.cluster_name, res.strip()))
 
         except Exception as e:
             import traceback
@@ -628,7 +630,8 @@ class RAAS_OT_find_working_dir(Operator):
 
         self.report({'INFO'}, "'%s' finished" % (self.bl_label))
         return {"FINISHED"}
-    
+
+
 class RAAS_OT_test_connection(Operator):
     """
         Goes through all cluster presets and for each tests the connection.
@@ -638,19 +641,12 @@ class RAAS_OT_test_connection(Operator):
     bl_description = ("Test")
 
     def execute(self, context):
-        try:            
+        try:
             # Get the cluster presets
             addonprefs = preferences()
             for preset in addonprefs.cluster_presets:
-                # if not preferences().check_valid_settings(preset, type='PROJECT_DIR'):
-                #     return {"CANCELLED"}
-
-                # if preset.allocation_name != "" and len(preset.working_dir) == 0:
-                #     raas_config.GetPidDir(preset)  # sets the working_dir in the preset
-
-                # Test connection
+                # Test connection by running "hostname" on the login node
                 if preset.is_enabled:
-                    #server = raas_config.GetServerFromType(preset.cluster_name.upper())
                     server = context.scene.raas_config_functions.call_get_server_from_type(preset.cluster_name.upper())
                     cmd = 'hostname'
                     res = raas_connection.ssh_command_sync(server, cmd, preset)
@@ -664,10 +660,11 @@ class RAAS_OT_test_connection(Operator):
                         (self.bl_label, e.__class__, e))
 
         self.report({'INFO'}, "'%s' finished" % (self.bl_label))
-        return {"FINISHED"}    
-            
-    
+        return {"FINISHED"}
+
+
 class RaasPreferences(AddonPreferences):
+    """Preferences of the BRaaS-HPC add-on (stored in the user preferences)."""
     bl_idname = ADDON_NAME
 
     error_message: StringProperty(
@@ -686,25 +683,16 @@ class RaasPreferences(AddonPreferences):
         default=False
     ) # type: ignore
 
-    # raas_server: StringProperty(
-    #     name='RaaS Server',
-    #     default=''
-    # )
-
+    # Credentials for the (legacy) REST server, see RaasAuthValidate.
     raas_username: StringProperty(
         name='Username',
         description='Username to access the server',
         default=''
     ) # type: ignore
 
-    raas_password: StringProperty(
-        name='Password',
-        description='Password to access the server',
-        default='',
-        subtype='PASSWORD'
-    ) # type: ignore
+    raas_password: SecretProperty('raas_password', 'Password', 'Password to access the server') # type: ignore
 
-    ## Adding new clusters
+    ## Cluster presets (one per cluster/project/account)
     cluster_presets: bpy.props.CollectionProperty(type=ClusterPresets)
 
     raas_working_dir: StringProperty(
@@ -744,16 +732,6 @@ class RaasPreferences(AddonPreferences):
         default=False
     ) # type: ignore
 
-    # raas_use_paramiko: BoolProperty(
-    #     name='Use Paramiko',
-    #     default=True
-    # )
-
-    # raas_ssh_library: EnumProperty(
-    #     name='SSH Library',
-    #     items=raas_config.ssh_library_items
-    # ) # type: ignore
-
     raas_account_type: EnumProperty(
         name='Account Type',
         items=raas_config.account_types_items
@@ -764,24 +742,7 @@ class RaasPreferences(AddonPreferences):
         default=''
     ) # type: ignore
 
-    # raas_da_username: StringProperty(
-    #     name='Username',
-    #     default=''
-    # )
-
-    # raas_private_key_password: StringProperty(
-    #     name='Key Passphrase',
-    #     default='',
-    #     subtype='PASSWORD'
-    # )
-
-    # raas_private_key_path: StringProperty(
-    #     name='Private Key Path',
-    #     description='Private Key Path',
-    #     subtype='FILE_PATH',
-    #     default=''
-    # )    
-
+    # Settings of the SSH key generator (RAAS_OT_generate_sshkey/upload_sshkey)
     raas_gen_private_key_path: StringProperty(
         name='Gen. Private Key Path',
         description='Gen. Private Key Path',
@@ -796,6 +757,7 @@ class RaasPreferences(AddonPreferences):
         default=''
     ) # type: ignore
 
+    # Installation of the scripts repository and Blender on the clusters
     raas_scripts_repository: StringProperty(
         name='Repository',
         default='https://github.com/It4innovations/braas-hpc.git'
@@ -808,41 +770,46 @@ class RaasPreferences(AddonPreferences):
 
     raas_blender_link: StringProperty(
         name='Link',
-        default='https://ftp.nluug.nl/pub/graphics/blender/release/Blender5.1/blender-5.1.1-linux-x64.tar.xz'
+        default='https://ftp.nluug.nl/pub/graphics/blender/release/Blender5.2/blender-5.2.5-linux-x64.tar.xz'
     ) # type: ignore
 
     raas_scripts_installed: BoolProperty(
         default=False
     ) # type: ignore
 
-    # raas_blender_installed: BoolProperty(
-    #     default=False
-    # ) # type: ignore    
+    raas_scripts_remote_path: StringProperty(
+        default='~/braas-hpc'
+    ) # type: ignore
 
-    # raas_gen_pid: StringProperty(
-    #     name='Project ID',
-    #     default=''
-    # )
+    raas_blender_installed: BoolProperty(
+        default=False
+    ) # type: ignore
+
+    raas_blender_remote_path: StringProperty(
+        default='~/blender'
+    ) # type: ignore
 
     raas_gen_username: StringProperty(
         name='Username',
         default=''
     ) # type: ignore
 
-    raas_gen_password: StringProperty(
-        name='Key Passphrase',
-        default='',
-        subtype='PASSWORD'
-    ) # type: ignore
+    raas_gen_password: SecretProperty('raas_gen_password', 'Key Passphrase') # type: ignore
 
     def check_valid_settings(self, cl, type='NONE'):
+        """Check the preset cl and the global settings; show an error popup if invalid.
+
+        type: 'PROJECT_DIR', 'INSTALL_SCRIPTS' or 'INSTALL_BLENDER' skip the
+        checks that require installed scripts/Blender; 'NONE' checks everything.
+        """
         if cl.raas_ssh_library == 'ASYNCSSH' or cl.raas_ssh_library == 'PARAMIKO':
             if len(cl.raas_da_username) == 0:
                 show_message_box(
                     message='Username is not set in preferences', icon='ERROR')
                 return False
 
-            if  not cl.raas_da_use_password and len(cl.raas_private_key_path) == 0:
+            if (not cl.raas_da_use_password and raas_config.one_time_password(cl.cluster_name) is None
+                    and len(cl.raas_private_key_path) == 0):
                 show_message_box(
                     message='Private Key File is not set in preferences', icon='ERROR')
                 return False
@@ -851,16 +818,26 @@ class RaasPreferences(AddonPreferences):
             show_message_box(
                 message='Scripts are not installed', icon='ERROR')
             return False
-        
+
+        if not raas_connection.valid_remote_install_path(self.raas_scripts_remote_path, 'braas-hpc'):
+            show_message_box(
+                message='Scripts remote path is not valid (e.g. ~/braas-hpc; the last directory has to start with braas-hpc)', icon='ERROR')
+            return False
+
         if len(self.raas_scripts_repository) == 0 or len(self.raas_scripts_repository_branch) == 0:
             show_message_box(
                 message='Git repository is not set in preferences', icon='ERROR')
-            return False        
-        
-        # if not self.raas_blender_installed and type != 'PROJECT_DIR' and type != 'INSTALL_SCRIPTS' and type != 'INSTALL_BLENDER':
-        #     show_message_box(
-        #         message='Blender is not installed', icon='ERROR')
-        #     return False        
+            return False
+
+        if not self.raas_blender_installed and type != 'PROJECT_DIR' and type != 'INSTALL_SCRIPTS' and type != 'INSTALL_BLENDER':
+            show_message_box(
+                message='Blender is not installed', icon='ERROR')
+            return False
+
+        if not raas_connection.valid_remote_install_path(self.raas_blender_remote_path, 'blender'):
+            show_message_box(
+                message='Blender remote path is not valid (e.g. ~/blender; the last directory has to start with blender)', icon='ERROR')
+            return False
 
         if len(self.raas_blender_link) == 0:
             show_message_box(
@@ -880,15 +857,11 @@ class RaasPreferences(AddonPreferences):
         return True
 
     def check_valid_settings_gen(self, type='NONE'):
+        """Check the SSH key generator settings (type='GENERATE' allows empty key paths)."""
         if not self.dependencies_installed:
             show_message_box(
                 message='Dependencies are not installed', icon='ERROR')
             return False
-
-        # if len(self.raas_gen_pid) == 0:
-        #     show_message_box(
-        #         message='Project ID is not set in the generate SSH keys section', icon='ERROR')
-        #     return False
 
         if len(self.raas_gen_username) == 0:
             show_message_box(
@@ -913,53 +886,26 @@ class RaasPreferences(AddonPreferences):
         return True
 
     def reset_messages(self):
+        """Clear the status messages shown in the preferences."""
         self.ok_message = ''
         self.error_message = ''
 
     def draw(self, context):
         layout = self.layout
 
-        # raas_pid = box.split(**factor(0.25), align=True)
-        # raas_pid.label(text='Project ID:')
-        # pid_box = raas_pid.row(align=True)
-        # pid_box.prop(self, 'raas_pid', text='')
-
-
-        # if self.raas_ssh_library == 'PARAMIKO':
-        #     box = layout.box()
-            
-        #     auth_split = box.split(**factor(0.25), align=True)
-        #     auth_split.label(text='Username:')
-        #     user_box = auth_split.row(align=True)
-        #     user_box.prop(self, 'raas_da_username', text='')
-
-        #     pkey_split = box.split(**factor(0.25), align=True)
-        #     pkey_split.label(text='Private Key File:')
-        #     user_box = pkey_split.row(align=True)
-        #     user_box.prop(self, 'raas_private_key_path', text='')
-
-        #     auth_split = box.split(**factor(0.25), align=True)
-        #     auth_split.label(text='Key Passphrase:')
-        #     user_box = auth_split.row(align=True)
-        #     user_box.prop(self, 'raas_private_key_password', text='')
-
-        # raas_pid_dir = box.split(**factor(0.25), align=True)
-        # raas_pid_dir.label(text='Project Dir:')
-        # pid_dir_box = raas_pid_dir.row(align=True)
-        # pid_dir_box.prop(self, 'raas_pid_dir', text='')
-        # pid_dir_box.operator(RAAS_OT_find_pid_dir.bl_idname, icon="CONSOLE")
-        
+        # --- Cluster presets
         box = layout.box()
 
         raas_pid = box.split(**factor(1.0), align=True)
-        pid_box = raas_pid.row(align=True)    
+        pid_box = raas_pid.row(align=True)
         pid_box.label(text='Cluster settings:')
 
         raas_pid = box.split(**factor(1.0), align=True)
         pid_box = raas_pid.row(align=True)
         pid_box.operator("pref.newcluster", icon="ADD")
-        
+
         for idx, preset in enumerate(self.cluster_presets):
+            # A preset without project and working dir cannot be used.
             if preset.working_dir == '' or preset.allocation_name == '':
                 preset.is_enabled = False
             box_row = box.box()
@@ -985,18 +931,27 @@ class RaasPreferences(AddonPreferences):
             rep_box = rep_box1.row(align=True)
             rep_box.prop(preset, 'raas_use_2FA', text='')
 
-            # pid_box.prop(preset, "raas_use_2FA")
-            # pid_box.prop(preset, "raas_da_use_password")            
-            
+            # Password or private key authentication
             if preset.raas_da_use_password:
                 pid_box.prop(preset, "raas_da_password")
             else:
                 pid_box.prop(preset, "raas_private_key_path")
                 pid_box.prop(preset, "raas_private_key_password")
+            pid_box.label(text=SECRET_NOTE, icon='INFO')
 
             raas_pid = box_row.split(**factor(1.0), align=True)
             pid_box = raas_pid.column(align=True)
-            pid_box.prop(preset, "raas_ssh_library")                
+            pid_box.prop(preset, "raas_ssh_library")
+            pid_box.prop(preset, "raas_blender_link", text='Blender Link (optional)')
+
+            code_name = raas_config.two_factor_prompt(preset.cluster_name)
+            if code_name:
+                pid_box.label(text='Login needs the %s (asked at connection; Paramiko or AsyncSSH)' % code_name, icon='INFO')
+            otp_name = raas_config.one_time_password(preset.cluster_name)
+            if otp_name:
+                pid_box.label(text='Password = %s (asked at every connection; Paramiko or AsyncSSH)' % otp_name, icon='INFO')
+            if preset.cluster_name == 'JUPITER' and not preset.raas_blender_link:
+                pid_box.label(text='JUPITER nodes are ARM (aarch64): set a Blender Link to a Linux ARM64 build', icon='ERROR')
 
             raas_pid = box_row.split(**factor(1.0), align=True)
             pid_box = raas_pid.column(align=True)
@@ -1005,13 +960,13 @@ class RaasPreferences(AddonPreferences):
             pid_box.prop(preset, "is_enabled")
             pid_box.operator("pref.removecluster", icon="CANCEL").index = idx
 
-
         if len(self.cluster_presets) > 0:
             raas_pid = box.split(**factor(1.0), align=True)
             pid_box = raas_pid.column(align=True)
             pid_box.operator(RAAS_OT_find_working_dir.bl_idname, icon="CONSOLE")
             pid_box.operator(RAAS_OT_test_connection.bl_idname, icon="CONSOLE")
 
+        # --- Local settings
         box = layout.box()
 
         raas_box = box.column()
@@ -1028,6 +983,7 @@ class RaasPreferences(AddonPreferences):
         pgroup_box = raas_pgroup.row(align=True)
         pgroup_box.prop(self, 'raas_project_group', text='')
 
+        # --- Python dependencies
         boxD = layout.box()
         boxD.label(text='Blender dependencies:')
 
@@ -1042,13 +998,7 @@ class RaasPreferences(AddonPreferences):
             boxD.operator(RAAS_OT_update_dependencies.bl_idname,
                           icon="CONSOLE")
 
-        # box = layout.box()
-
-        # par_split = box.split(**factor(0.25), align=True)
-        # par_split.label(text='SSH Library:')
-        # user_box = par_split.row(align=True)        
-        # user_box.prop(self, 'raas_ssh_library', text='')  
-
+        # --- Installation of scripts and Blender on the clusters
         box = layout.box()
 
         boxG = box.box()
@@ -1057,14 +1007,22 @@ class RaasPreferences(AddonPreferences):
         rep_split.label(text='Git Repository (Scripts):')
         rep_box1 = rep_split.row(align=True)
         rep_box = rep_box1.row(align=True)
-        # rep_box.enabled = False
         rep_box.prop(self, 'raas_scripts_repository', text='')
         rep_box = rep_box1.row(align=True)
-        # rep_box.enabled = True
         rep_box.prop(self, 'raas_scripts_repository_branch', text='')
-            
-        #boxG = box.box()
-        #boxG.label(text='Install Blender:')
+
+        rep_split = boxG.split(**factor(0.25), align=True)
+        rep_split.label(text='Scripts remote path:')
+        rep_box1 = rep_split.row(align=True)
+        rep_box = rep_box1.row(align=True)
+        rep_box.prop(self, 'raas_scripts_remote_path', text='')
+
+        rep_split = boxG.split(**factor(0.25), align=True)
+        rep_split.label(text='Scripts already installed:')
+        rep_box1 = rep_split.row(align=True)
+        rep_box = rep_box1.row(align=True)
+        rep_box.prop(self, 'raas_scripts_installed', text='')
+
         rep_split = boxG.split(**factor(0.25), align=True)
         rep_split.label(text='Link (Blender):')
         rep_box1 = rep_split.row(align=True)
@@ -1072,116 +1030,41 @@ class RaasPreferences(AddonPreferences):
         rep_box.prop(self, 'raas_blender_link', text='')
 
         rep_split = boxG.split(**factor(0.25), align=True)
-        rep_split.label(text='Manual Installation / Scripts allready installed:')
+        rep_split.label(text='Blender remote path:')
         rep_box1 = rep_split.row(align=True)
         rep_box = rep_box1.row(align=True)
-        rep_box.prop(self, 'raas_scripts_installed', text='')
+        rep_box.prop(self, 'raas_blender_remote_path', text='')
 
-        # if self.raas_scripts_installed == False:
-        #     if not self.raas_scripts_installed:
-        #         boxG.label(text='Scripts are not installed', icon='ERROR')
+        rep_split = boxG.split(**factor(0.25), align=True)
+        rep_split.label(text='Blender already installed:')
+        rep_box1 = rep_split.row(align=True)
+        rep_box = rep_box1.row(align=True)
+        rep_box.prop(self, 'raas_blender_installed', text='')
 
-        #     boxG.operator(RAAS_OT_install_scripts.bl_idname,
-        #                     icon="CONSOLE", text="Install scripts on the cluster")
-        # else:
-        #     boxG.operator(RAAS_OT_install_scripts.bl_idname,
-        #                     icon="CONSOLE", text="Update scripts")
-
-
-        # if self.raas_blender_installed == False:
-        #     if not self.raas_blender_installed:
-        #         boxG.label(text='Blender is not installed', icon='ERROR')
-
-        #     boxG.operator(RAAS_OT_install_blender.bl_idname,
-        #                     icon="CONSOLE", text="Install Blender on the cluster")
-        # else:
-        #     boxG.operator(RAAS_OT_install_blender.bl_idname,
-        #                     icon="CONSOLE", text="Update Blender")
-
-        if self.raas_scripts_installed == False: # or self.raas_blender_installed == False:
-            if not self.raas_scripts_installed:
-                boxG.label(text='Scripts are not installed', icon='ERROR')
-
-            # if not self.raas_blender_installed:
-            #     boxG.label(text='Blender is not installed', icon='ERROR')
-
+        if not self.raas_scripts_installed or not self.raas_blender_installed:
+            boxG.label(text='Blender/Scripts are not installed', icon='ERROR')
             boxG.operator(RAAS_OT_install_scripts.bl_idname,
                             icon="CONSOLE", text="Install scripts and Blender on the cluster(s)")
         else:
             boxG.operator(RAAS_OT_install_scripts.bl_idname,
-                            icon="CONSOLE", text="Update scripts and Blender on the cluster(s)")
-
-        # boxG = box.box()
-        # show_gen_split = boxG.split(**factor(0.25), align=True)
-        # show_gen_split.label(text='Generate SSH keys:')
-        # user_box = show_gen_split.row(align=True)
-        # user_box.prop(self, 'show_ssh_gen', text='')
-
-        # if self.raas_ssh_library == 'PARAMIKO' and self.show_ssh_gen == True:
-
-        #     # boxG.label(text='Generate SSH keys:')
-
-        #     # raas_pid = boxG.split(**factor(0.25), align=True)
-        #     # raas_pid.label(text='Project ID:')
-        #     # pid_box = raas_pid.row(align=True)
-        #     # pid_box.prop(self, 'raas_gen_pid', text='')
-
-        #     auth_split = boxG.split(**factor(0.25), align=True)
-        #     auth_split.label(text='Username:')
-        #     user_box = auth_split.row(align=True)
-        #     user_box.prop(self, 'raas_gen_username', text='')
-
-        #     pkey_split = boxG.split(**factor(0.25), align=True)
-        #     pkey_split.label(text='Public Key File:')
-        #     user_box = pkey_split.row(align=True)
-        #     user_box.prop(self, 'raas_gen_public_key_path', text='')
-
-        #     pkey_split = boxG.split(**factor(0.25), align=True)
-        #     pkey_split.label(text='Private Key File:')
-        #     user_box = pkey_split.row(align=True)
-        #     user_box.prop(self, 'raas_gen_private_key_path', text='')
-
-        #     auth_split = boxG.split(**factor(0.25), align=True)
-        #     auth_split.label(text='Key Passphrase:')
-        #     user_box = auth_split.row(align=True)
-        #     user_box.prop(self, 'raas_gen_password', text='')
-
-        #     boxG.operator(RAAS_OT_generate_sshkey.bl_idname,
-        #                     icon="CONSOLE")
-
-        #     acc_split = boxG.split(**factor(0.25), align=True)
-        #     acc_split.label(text='Account Type:')
-        #     acc_box = acc_split.row(align=True)
-        #     acc_box.prop(self, 'raas_account_type', text='')
-
-        #     boxG.operator(RAAS_OT_upload_sshkey.bl_idname, icon="URL")
-
-        #     # boxG = boxG.column()
-        #     # boxG.label(
-        #     #     text='Please wait a minute for the public key to install on all clusters before running Setup.')
-        #     # boxG.operator(RAAS_OT_setup_sshkey.bl_idname, icon="COPY_ID")
-
+                            icon="CONSOLE", text="Update scripts and Blender on the cluster(s)").update = True
 
 def ctx_preferences():
-    """Returns bpy.context.preferences in a 2.79-compatible way."""
-    try:
-        return bpy.context.preferences
-    except AttributeError:
-        return bpy.context.user_preferences
+    """Returns bpy.context.preferences."""
+    return bpy.context.preferences
 
 
 def preferences() -> RaasPreferences:
+    """Return the preferences of this add-on."""
     return ctx_preferences().addons[ADDON_NAME].preferences
 
 
 class RaasAuthValidate(async_loop.AsyncModalOperatorMixin, Operator):
+    """Validate the REST server credentials by requesting an authentication token"""
     bl_idname = 'raas_auth.validate'
     bl_label = 'Validate'
 
-    # def execute(self, context):
     async def async_execute(self, context):
-        # from . import raas_pref
-
         addon_prefs = preferences()
         addon_prefs.reset_messages()
 
@@ -1190,18 +1073,25 @@ class RaasAuthValidate(async_loop.AsyncModalOperatorMixin, Operator):
         except:
             resp = None
 
-        # resp = await raas_server.get_token(addon_prefs.raas_username, addon_prefs.raas_password)
+        # A valid token is a UUID (36 characters).
         if resp and len(resp) == 36:
             addon_prefs.ok_message = 'Authentication token is valid.'
         else:
             addon_prefs.error_message = 'Authentication token is not valid!'
 
-        # return {'FINISHED'}
         self.quit()
 
 
 def register():
     """register."""
+
+    # Secrets saved in the preferences by older versions (read before
+    # RaasPreferences hides them behind its in-memory properties).
+    try:
+        legacy_secrets = _take_legacy_preferences_secrets()
+    except Exception as e:
+        log.warning('Unable to read saved passwords from the preferences: %s', e)
+        legacy_secrets = {}
 
     bpy.utils.register_class(ClusterPresets)
     bpy.utils.register_class(RaasPreferences)
@@ -1215,21 +1105,22 @@ def register():
     bpy.utils.register_class(RAAS_OT_find_working_dir)
     bpy.utils.register_class(RAAS_OT_test_connection)
     bpy.utils.register_class(RAAS_OT_install_scripts)
-    # bpy.utils.register_class(RAAS_OT_install_blender)
 
+    # Detect whether the Python dependencies are already installed.
     try:
         for dependency in python_dependencies:
             import_module(module_name=dependency.module,
                           global_name=dependency.name)
 
-        # check_internal_addons()
-        # check_external_addons()
-
         preferences().dependencies_installed = True
     except ModuleNotFoundError:
         preferences().dependencies_installed = False
 
-    return
+    # Never keep passwords in userpref.blend (saved by older versions).
+    try:
+        _remove_stored_secrets(legacy_secrets)
+    except Exception as e:
+        log.warning('Unable to remove saved passwords from the preferences: %s', e)
 
 
 def unregister():
@@ -1247,6 +1138,3 @@ def unregister():
     bpy.utils.unregister_class(RAAS_OT_find_working_dir)
     bpy.utils.unregister_class(RAAS_OT_test_connection)
     bpy.utils.unregister_class(RAAS_OT_install_scripts)
-    # bpy.utils.unregister_class(RAAS_OT_install_blender)
-
-    return

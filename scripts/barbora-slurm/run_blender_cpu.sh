@@ -1,10 +1,33 @@
 #!/bin/bash
 
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
+# (c) IT4Innovations, VSB-TUO
+
 set +e
 ###############################################
-BLEND_FILE=$@
+# Blender installation directory ("Blender remote path" in the add-on
+# preferences); default ~/blender if the job does not define it.
+blender_remote_path="${blender_remote_path:-${HOME}/blender}"
+# Values from the add-on are passed literally, so expand a leading "~/" here.
+blender_remote_path="${blender_remote_path/#\~\//${HOME}/}"
 ###############################################
-if [ ${frame_start} == ${frame_end}  ]; then
+BLEND_FILE="$*"
+# Values from the add-on are passed literally, so expand a leading "~/" here.
+work_dir="${work_dir/#\~\//${HOME}/}"
+###############################################
+if [ "${frame_start}" == "${frame_end}" ]; then
   FRAME=${frame_start}
   FRAME_CMD="--render-frame ${FRAME}"
 else
@@ -18,12 +41,12 @@ if [ ${#job_arrays} -ge 1  ]; then
 fi
 ###############################################
 if [ ${#work_dir} -ge 1  ]; then
-  cd ${work_dir}
+  cd "${work_dir}"
   mkdir -p job
   cd job
 
-  if [ ${frame_start} == ${FRAME}  ]; then  
-    sacct --format=JobID%20,Jobname%50,state,Submit,start,end -j ${SLURM_JOBID} | grep -v "\." > ${work_dir}.job
+  if [ "${frame_start}" == "${FRAME}" ]; then  
+    sacct --format=JobID%20,Jobname%50,state,Submit,start,end -j ${SLURM_JOBID} | grep -v "\." > "${work_dir}.job"
   fi  
 fi
 ###############################################
@@ -41,10 +64,10 @@ ERR_XORG=${LOG_DIR}/${FRAME}_XORG.err
 
 ###############################################
 
-mkdir -p ${LOG_DIR}
-mkdir -p ${IN_DIR}
-mkdir -p ${OUT_DIR}
-mkdir -p ${CACHE_DIR}
+mkdir -p "${LOG_DIR}"
+mkdir -p "${IN_DIR}"
+mkdir -p "${OUT_DIR}"
+mkdir -p "${CACHE_DIR}"
 
 ###############################################
 #ml Blender/${blender_version}
@@ -53,6 +76,6 @@ ml CUDA
 ml Mesa
 ###############################################
 #apptainer exec -B /scratch -B /mnt -B /apps -B ${CUDA_ROOT}:/usr/local/cuda --nv /apps/all/OS/Ubuntu/ubuntu_blender/ubuntu_blender.img /apps/all/Blender/${blender_version}
-~/blender/blender --factory-startup --enable-autoexec -noaudio --background ${IN_DIR}/${BLEND_FILE} -E CYCLES --render-output ${OUT_DIR}/###### ${FRAME_CMD} >> ${LOG} 2>> ${ERR}
+"${blender_remote_path}/blender" --factory-startup --enable-autoexec -noaudio --background "${IN_DIR}/${BLEND_FILE}" -E CYCLES --python-expr "import bpy; [(setattr(s.cycles, 'device', 'CPU'), setattr(s.render, 'compositor_device', 'CPU')) for s in bpy.data.scenes]" --render-output "${OUT_DIR}/######" ${FRAME_CMD} >> "${LOG}" 2>> "${ERR}"
 
 
