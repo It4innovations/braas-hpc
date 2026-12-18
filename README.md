@@ -8,7 +8,7 @@ We provide a Python add-on for Blender that can re-formulate a typical user scen
 - **Multiple HPC Cluster Support**: Connect to various supercomputing facilities including:
     - Support of Slurm-based HPC clusters:
         - Support of [Barbora](https://www.it4i.cz/en/infrastructure/barbora) supercomputer
-        - Support of [Barbora NG] (https://www.it4i.cz/en/infrastructure/barbora-ng) supercomputer
+        - Support of [Barbora NG](https://www.it4i.cz/en/infrastructure/barbora-ng) supercomputer
         - Support of [Karolina](https://www.it4i.cz/en/infrastructure/karolina) supercomputer
         - Support of [LUMI](https://lumi-supercomputer.eu) supercomputer
         - Support of [Leonardo](https://www.hpc.cineca.it/systems/hardware/leonardo) supercomputer
