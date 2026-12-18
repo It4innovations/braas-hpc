@@ -872,6 +872,7 @@ class RaasSession:
                     try:
                         transport.auth_password(username, password, fallback=False)
                     except paramiko.BadAuthenticationType as e:
+                        print("SSH password method not accepted, allowed: %s" % (e.allowed_types,), flush=True)
                         # Password only accepted inside keyboard-interactive
                         if 'keyboard-interactive' not in (e.allowed_types or []):
                             raise
@@ -879,11 +880,18 @@ class RaasSession:
                     return
 
                 def auth_handler(title, instructions, prompt_list):
+                    # The prompts (never the answers) are printed for diagnostics
+                    print("SSH keyboard-interactive: title=%r instructions=%r prompts=%r" % (
+                        title, instructions, [(p, bool(e)) for p, e in prompt_list]), flush=True)
                     responses = []
                     for prompt_text, echo in prompt_list:
                         prompt_lower = prompt_text.lower()
 
-                        if any(keyword in prompt_lower for keyword in ['password', 'passphrase']) and not echo:
+                        if self.totp_code is None and not echo:
+                            # No 2FA code: a hidden prompt can only ask for the password
+                            # (e.g. ALCF MobilePASS+ "Passcode:"/"Password:")
+                            responses.append(self.password or '')
+                        elif any(keyword in prompt_lower for keyword in ['password', 'passphrase']) and not echo:
                             # Password prompt
                             responses.append(self.password or '')
                         else:
@@ -891,12 +899,17 @@ class RaasSession:
                             # 'code', '2fa', 'totp') or unknown prompt
                             responses.append(self.totp_code or '')
 
+                    # Shape of the answers only (length, digits), never their value
+                    print("SSH keyboard-interactive answers: %r" % (
+                        [(len(r), r.isdigit(), r != r.strip()) for r in responses],), flush=True)
                     return responses
 
                 kind = "2FA" if self.totp_code is not None else "Password"
+                print("SSH keyboard-interactive login as %r" % (username,), flush=True)
                 try:
                     transport.auth_interactive(username, auth_handler)
                 except Exception as auth_ex:
+                    print("SSH keyboard-interactive failed: %r" % (auth_ex,), flush=True)
                     raise paramiko.AuthenticationException(
                         f"{kind} authentication failed (wrong or already used code / password?): {auth_ex}")
                 if not transport.is_authenticated():

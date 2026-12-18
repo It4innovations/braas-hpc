@@ -38,7 +38,7 @@ import uuid
 
 import bpy
 from bpy.types import AddonPreferences, Operator
-from bpy.props import StringProperty, EnumProperty, BoolProperty
+from bpy.props import StringProperty, EnumProperty, BoolProperty, IntProperty
 
 from . import async_loop
 from . import raas_server
@@ -354,15 +354,32 @@ class RAAS_OT_install_scripts(Operator):
         options={'SKIP_SAVE'}
     ) # type: ignore
 
+    preset_index: IntProperty(
+        name='Preset',
+        description='Install only with this cluster preset (-1: all enabled presets)',
+        default=-1,
+        options={'SKIP_SAVE'}
+    ) # type: ignore
+
+    with_blender: BoolProperty(
+        name='Blender',
+        description='Install Blender too (with one preset only)',
+        default=True,
+        options={'SKIP_SAVE'}
+    ) # type: ignore
+
     def execute(self, context):
         prefs = preferences()
         functions = context.scene.raas_config_functions
+        single = 0 <= self.preset_index < len(prefs.cluster_presets)
 
         # Every enabled preset with its own cluster, user or install paths (presets that differ
         # only in project, partition etc. share one installation)
         presets = {}
-        for p in prefs.cluster_presets:
-            if not p.is_enabled:
+        for i, p in enumerate(prefs.cluster_presets):
+            if single and i != self.preset_index:
+                continue
+            if not p.is_enabled and not single:
                 continue
             key = (p.cluster_name, p.raas_da_username, scripts_path_for_preset(p, prefs),
                    blender_path_for_preset(p, prefs), blender_link_for_preset(p, prefs))
@@ -376,8 +393,10 @@ class RAAS_OT_install_scripts(Operator):
             if not prefs.check_valid_settings(p, type='INSTALL_SCRIPTS'):
                 return {"CANCELLED"}
 
-        install_scripts = self.update or not prefs.raas_scripts_installed
+        install_scripts = self.update or not prefs.raas_scripts_installed or single
         install_blender = self.update or not prefs.raas_blender_installed
+        if single:
+            install_blender = self.with_blender
 
         for p in presets.values():
             cluster_name = p.cluster_name
@@ -416,9 +435,9 @@ class RAAS_OT_install_scripts(Operator):
                 self.report({'ERROR'}, "Scripts could not be installed.")
                 return {"CANCELLED"}
 
-        if install_scripts:
+        if install_scripts and not single:  # the flags mean: installed on all clusters
             prefs.raas_scripts_installed = True
-        if install_blender:
+        if install_blender and not single:
             prefs.raas_blender_installed = True
 
         self.report({'INFO'}, "'%s' finished (%s)" % (self.bl_label, ', '.join(sorted({p.cluster_name for p in presets.values()}))))
@@ -481,6 +500,7 @@ class RAAS_OT_NewClusterPreset(bpy.types.Operator):
     def execute(self, context):
         addonprefs = preferences()
         addonprefs.cluster_presets.add()  # New preset
+        addonprefs.cluster_presets_index = len(addonprefs.cluster_presets) - 1
 
         return {'FINISHED'}
 
@@ -497,7 +517,10 @@ class RAAS_OT_RemoveClusterPreset(bpy.types.Operator):
 
     def execute(self, context):
         addonprefs = preferences()
+        if not 0 <= self.index < len(addonprefs.cluster_presets):
+            return {'CANCELLED'}
         addonprefs.cluster_presets.remove(self.index)  # Remove this preset
+        addonprefs.cluster_presets_index = max(0, min(self.index, len(addonprefs.cluster_presets) - 1))
 
         return {'FINISHED'}
 
@@ -720,6 +743,54 @@ class RAAS_OT_test_connection(Operator):
         return {"FINISHED"}
 
 
+# Properties that other add-ons add to the cluster presets, shown in their
+# "Remote Paths": (property name, label)
+PRESET_EXTRA_PATHS = [
+    ('raas_interactive_scripts_remote_path', 'Interactive Scripts Path'),
+]
+
+
+def preferences_section(layout, idname, title, icon='NONE', default_closed=False, boxed=False):
+    """A collapsible section of the preferences; returns its layout, None when closed.
+
+    boxed: the section in a frame (subsections, e.g. the settings of the selected preset).
+    """
+    if boxed:
+        layout = layout.box()
+    if hasattr(layout, 'panel'):
+        header, body = layout.panel(idname, default_closed=default_closed)
+        header.label(text=title, icon=icon)
+        return body
+    box = layout.box()  # Blender without UILayout.panel
+    box.label(text=title, icon=icon)
+    return box
+
+
+def _split_column(layout):
+    """Column with the labels on the left and the values on the right (as Blender's preferences)."""
+    col = layout.column()
+    col.use_property_split = True
+    col.use_property_decorate = False
+    return col
+
+
+class RAAS_UL_cluster_presets(bpy.types.UIList):
+    """The cluster presets in the preferences: enabled, cluster, project, user, partition."""
+    bl_idname = 'RAAS_UL_cluster_presets'
+
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
+        cluster = {c[0]: c[1] for c in raas_config.Cluster_items}.get(item.cluster_name, item.cluster_name)
+        row = layout.row(align=True)
+        row.prop(item, "is_enabled", text="")
+        split = row.split(factor=0.25)
+        split.label(text=cluster)
+        split = split.split(factor=0.4)
+        split.label(text=item.allocation_name or '(no project)')
+        split = split.split(factor=0.5)
+        split.label(text=item.raas_da_username or '(no user)')
+        split.label(text=item.partition_name, icon='ERROR' if not item.working_dir or not item.allocation_name else 'NONE')
+
+
 class RaasPreferences(AddonPreferences):
     """Preferences of the BRaaS-HPC add-on (stored in the user preferences)."""
     bl_idname = ADDON_NAME
@@ -751,6 +822,14 @@ class RaasPreferences(AddonPreferences):
 
     ## Cluster presets (one per cluster/project/account)
     cluster_presets: bpy.props.CollectionProperty(type=ClusterPresets)
+
+    # Preset selected in the list of the preferences (not the preset of the scene)
+    cluster_presets_index: IntProperty(
+        name='Selected Preset',
+        default=0,
+        min=0,
+        options={'SKIP_SAVE'}
+    ) # type: ignore
 
     raas_working_dir: StringProperty(
         name='Project Dir',
@@ -949,165 +1028,152 @@ class RaasPreferences(AddonPreferences):
 
     def draw(self, context):
         layout = self.layout
+        self._draw_general(layout)
+        self._draw_clusters(layout, context)
+        self._draw_installation(layout)
 
-        # --- Cluster presets
-        box = layout.box()
+    def _draw_general(self, layout):
+        body = preferences_section(layout, "braas_hpc_general", "General", 'PREFERENCES')
+        if body is None:
+            return
+        row = body.row()
+        if self.dependencies_installed:
+            row.label(text="Python dependencies are installed", icon='CHECKMARK')
+            row.operator(RAAS_OT_update_dependencies.bl_idname, icon='FILE_REFRESH')
+        else:
+            row.alert = True
+            row.label(text="Python dependencies are not installed", icon='ERROR')
+            row.operator(RAAS_OT_install_dependencies.bl_idname, icon='IMPORT')
 
-        raas_pid = box.split(**factor(1.0), align=True)
-        pid_box = raas_pid.row(align=True)
-        pid_box.label(text='Cluster settings:')
+        col = _split_column(body)
+        row = col.row(align=True)
+        row.prop(self, 'raas_job_storage_path', text='Local Storage Path')
+        row.operator('raas.explore_file_path', text='', icon='DISK_DRIVE').path = self.raas_job_storage_path
+        col.prop(self, 'raas_project_group', text='Working Group')
 
-        raas_pid = box.split(**factor(1.0), align=True)
-        pid_box = raas_pid.row(align=True)
-        pid_box.operator("pref.newcluster", icon="ADD")
+    def _draw_clusters(self, layout, context):
+        body = preferences_section(layout, "braas_hpc_clusters", "Clusters", 'NETWORK_DRIVE')
+        if body is None:
+            return
 
-        for idx, preset in enumerate(self.cluster_presets):
-            # A preset without project and working dir cannot be used.
-            if preset.working_dir == '' or preset.allocation_name == '':
+        # A preset without project and working dir cannot be used.
+        for preset in self.cluster_presets:
+            if preset.is_enabled and (preset.working_dir == '' or preset.allocation_name == ''):
                 preset.is_enabled = False
-            box_row = box.box()
-            raas_pid = box_row.split(**factor(1.0), align=True)
-            pid_box = raas_pid.column(align=True)
-            pid_box.prop(preset, "cluster_name")
-            pid_box.prop(preset, "partition_name")
-            pid_box.prop(preset, "job_type")
 
-            raas_pid = box_row.split(**factor(1.0), align=True)
-            pid_box = raas_pid.column(align=True)
-            pid_box.prop(preset, "raas_da_username")
+        row = body.row()
+        row.template_list(RAAS_UL_cluster_presets.bl_idname, "", self, "cluster_presets",
+                          self, "cluster_presets_index", rows=4)
+        col = row.column(align=True)
+        col.operator(RAAS_OT_NewClusterPreset.bl_idname, text="", icon='ADD')
+        remove = col.operator(RAAS_OT_RemoveClusterPreset.bl_idname, text="", icon='REMOVE')
+        remove.index = self.cluster_presets_index
 
-            rep_split = box_row.split(**factor(0.25), align=True)
-            rep_split.label(text='Use Password:')
-            rep_box1 = rep_split.row(align=True)
-            rep_box = rep_box1.row(align=True)
-            rep_box.prop(preset, 'raas_da_use_password', text='')
+        row = body.row(align=True)
+        row.enabled = len(self.cluster_presets) > 0
+        row.operator(RAAS_OT_test_connection.bl_idname, icon='LINKED')
+        row.operator(RAAS_OT_find_working_dir.bl_idname, icon='VIEWZOOM')
 
-            rep_split = box_row.split(**factor(0.25), align=True)
-            rep_split.label(text='Use 2FA:')
-            rep_box1 = rep_split.row(align=True)
-            rep_box = rep_box1.row(align=True)
-            rep_box.prop(preset, 'raas_use_2FA', text='')
+        if not 0 <= self.cluster_presets_index < len(self.cluster_presets):
+            body.label(text="Add a cluster preset (+) or select one", icon='INFO')
+            return
+        preset = self.cluster_presets[self.cluster_presets_index]
 
-            # Password or private key authentication
+        body.separator()
+        cluster = {c[0]: c[1] for c in raas_config.Cluster_items}.get(preset.cluster_name, preset.cluster_name)
+        details = ', '.join(v for v in (preset.allocation_name, preset.raas_da_username) if v)
+        body.label(text='Selected preset: %s%s' % (cluster, ' (%s)' % details if details else ''), icon='TOOL_SETTINGS')
+
+        # Cluster and project
+        sub = preferences_section(body, "braas_hpc_preset_cluster", "Cluster and Project", 'WORLD', boxed=True)
+        if sub is not None:
+            col = _split_column(sub)
+            col.prop(preset, "cluster_name")
+            col.prop(preset, "partition_name")
+            col.prop(preset, "job_type")
+            col.separator()
+            col.prop(preset, "allocation_name")
+            col.prop(preset, "working_dir", text='Project Dir')
+            col.prop(preset, "is_enabled")
+            if preset.working_dir == '' or preset.allocation_name == '':
+                info = sub.column(align=True)
+                info.alert = True
+                info.label(text="Project and Project Dir are needed to enable the preset", icon='ERROR')
+                info.label(text="(Find Working Dirs fills an empty Project Dir)", icon='BLANK1')
+
+        # Login
+        sub = preferences_section(body, "braas_hpc_preset_login", "Login", 'LOCKED', boxed=True)
+        if sub is not None:
+            col = _split_column(sub)
+            col.prop(preset, "raas_da_username")
+            col.prop(preset, "raas_ssh_library")
+            col.prop(preset, "raas_da_use_password")
             if preset.raas_da_use_password:
-                pid_box.prop(preset, "raas_da_password")
+                col.prop(preset, "raas_da_password")
             else:
-                pid_box.prop(preset, "raas_private_key_path")
-                pid_box.prop(preset, "raas_private_key_password")
-            pid_box.label(text=SECRET_NOTE, icon='INFO')
-
-            raas_pid = box_row.split(**factor(1.0), align=True)
-            pid_box = raas_pid.column(align=True)
-            pid_box.prop(preset, "raas_ssh_library")
-            pid_box.prop(preset, "raas_blender_link", text='Blender Link (optional)')
-            pid_box.prop(preset, "raas_scripts_remote_path", text='Scripts Remote Path (optional)')
-            pid_box.prop(preset, "raas_blender_remote_path", text='Blender Remote Path (optional)')
-
+                col.prop(preset, "raas_private_key_path")
+                col.prop(preset, "raas_private_key_password")
+            col.prop(preset, "raas_use_2FA")
+            notes = sub.column(align=True)
             code_name = raas_config.two_factor_prompt(preset.cluster_name)
             if code_name:
-                pid_box.label(text='Login needs the %s (asked at connection; Paramiko or AsyncSSH)' % code_name, icon='INFO')
+                notes.label(text='Login needs the %s (asked at connection; Paramiko or AsyncSSH)' % code_name, icon='INFO')
             otp_name = raas_config.one_time_password(preset.cluster_name)
             if otp_name:
-                pid_box.label(text='Password = %s (asked at every connection; Paramiko or AsyncSSH)' % otp_name, icon='INFO')
+                notes.label(text='Password = %s (asked at every connection; Paramiko or AsyncSSH)' % otp_name, icon='INFO')
+            notes.label(text=SECRET_NOTE, icon='INFO')
+
+        # Own remote paths of the preset
+        sub = preferences_section(body, "braas_hpc_preset_paths", "Remote Paths (optional)", 'FILE_FOLDER',
+                                  default_closed=True, boxed=True)
+        if sub is not None:
+            col = _split_column(sub)
+            col.prop(preset, "raas_scripts_remote_path", text='Scripts Remote Path')
+            col.prop(preset, "raas_blender_remote_path", text='Blender Remote Path')
+            col.prop(preset, "raas_blender_link", text='Blender Link')
+            # Settings of other add-ons for this preset (e.g. BRaaS-HPC-Interactive)
+            for prop_name, text in PRESET_EXTRA_PATHS:
+                if hasattr(preset, prop_name):
+                    col.prop(preset, prop_name, text=text)
+            sub.label(text='Empty: the common setting of "Installation on the Clusters"', icon='INFO')
+            row = sub.row(align=True)
+            op = row.operator(RAAS_OT_install_scripts.bl_idname, icon='IMPORT', text='Install Scripts on this Cluster')
+            op.preset_index = self.cluster_presets_index
+            op.with_blender = False
+            op = row.operator(RAAS_OT_install_scripts.bl_idname, icon='BLENDER', text='Scripts and Blender')
+            op.preset_index = self.cluster_presets_index
+            op.with_blender = True
             if preset.cluster_name == 'JUPITER' and not preset.raas_blender_link:
-                pid_box.label(text='JUPITER nodes are ARM (aarch64): set a Blender Link to a Linux ARM64 build', icon='ERROR')
+                warn = sub.row()
+                warn.alert = True
+                warn.label(text='JUPITER nodes are ARM (aarch64): set a Blender Link to a Linux ARM64 build', icon='ERROR')
 
-            raas_pid = box_row.split(**factor(1.0), align=True)
-            pid_box = raas_pid.column(align=True)
-            pid_box.prop(preset, "allocation_name")
-            pid_box.prop(preset, "working_dir", text='Dir')
-            pid_box.prop(preset, "is_enabled")
-            pid_box.operator("pref.removecluster", icon="CANCEL").index = idx
-
-        if len(self.cluster_presets) > 0:
-            raas_pid = box.split(**factor(1.0), align=True)
-            pid_box = raas_pid.column(align=True)
-            pid_box.operator(RAAS_OT_find_working_dir.bl_idname, icon="CONSOLE")
-            pid_box.operator(RAAS_OT_test_connection.bl_idname, icon="CONSOLE")
-
-        # --- Local settings
-        box = layout.box()
-
-        raas_box = box.column()
-        path_split = raas_box.split(**factor(0.25), align=True)
-        path_split.label(text='Local Storage Path:')
-        path_box = path_split.row(align=True)
-        path_box.prop(self, 'raas_job_storage_path', text='')
-        props = path_box.operator(
-            'raas.explore_file_path', text='', icon='DISK_DRIVE')
-        props.path = self.raas_job_storage_path
-
-        raas_pgroup = box.split(**factor(0.25), align=True)
-        raas_pgroup.label(text='Working Group:')
-        pgroup_box = raas_pgroup.row(align=True)
-        pgroup_box.prop(self, 'raas_project_group', text='')
-
-        # --- Python dependencies
-        boxD = layout.box()
-        boxD.label(text='Blender dependencies:')
-
-        dependencies_installed = preferences().dependencies_installed
-        if not dependencies_installed:
-            boxD.label(text='Dependencies are not installed', icon='ERROR')
-
-        if not dependencies_installed:
-            boxD.operator(RAAS_OT_install_dependencies.bl_idname,
-                          icon="CONSOLE")
-        else:
-            boxD.operator(RAAS_OT_update_dependencies.bl_idname,
-                          icon="CONSOLE")
-
-        # --- Installation of scripts and Blender on the clusters
-        box = layout.box()
-
-        boxG = box.box()
-        boxG.label(text='Install scripts and Blender:')
-        rep_split = boxG.split(**factor(0.25), align=True)
-        rep_split.label(text='Git Repository (Scripts):')
-        rep_box1 = rep_split.row(align=True)
-        rep_box = rep_box1.row(align=True)
-        rep_box.prop(self, 'raas_scripts_repository', text='')
-        rep_box = rep_box1.row(align=True)
-        rep_box.prop(self, 'raas_scripts_repository_branch', text='')
-
-        boxG.label(text='Remote paths and Blender link apply to all clusters; a cluster preset can set its own', icon='INFO')
-        rep_split = boxG.split(**factor(0.25), align=True)
-        rep_split.label(text='Scripts remote path:')
-        rep_box1 = rep_split.row(align=True)
-        rep_box = rep_box1.row(align=True)
-        rep_box.prop(self, 'raas_scripts_remote_path', text='')
-
-        rep_split = boxG.split(**factor(0.25), align=True)
-        rep_split.label(text='Scripts already installed:')
-        rep_box1 = rep_split.row(align=True)
-        rep_box = rep_box1.row(align=True)
-        rep_box.prop(self, 'raas_scripts_installed', text='')
-
-        rep_split = boxG.split(**factor(0.25), align=True)
-        rep_split.label(text='Link (Blender):')
-        rep_box1 = rep_split.row(align=True)
-        rep_box = rep_box1.row(align=True)
-        rep_box.prop(self, 'raas_blender_link', text='')
-
-        rep_split = boxG.split(**factor(0.25), align=True)
-        rep_split.label(text='Blender remote path:')
-        rep_box1 = rep_split.row(align=True)
-        rep_box = rep_box1.row(align=True)
-        rep_box.prop(self, 'raas_blender_remote_path', text='')
-
-        rep_split = boxG.split(**factor(0.25), align=True)
-        rep_split.label(text='Blender already installed:')
-        rep_box1 = rep_split.row(align=True)
-        rep_box = rep_box1.row(align=True)
-        rep_box.prop(self, 'raas_blender_installed', text='')
+    def _draw_installation(self, layout):
+        body = preferences_section(layout, "braas_hpc_install", "Installation on the Clusters", 'IMPORT')
+        if body is None:
+            return
+        col = _split_column(body)
+        row = col.row(align=True)
+        row.prop(self, 'raas_scripts_repository', text='Scripts Repository')
+        row.prop(self, 'raas_scripts_repository_branch', text='')
+        col.prop(self, 'raas_scripts_remote_path', text='Scripts Remote Path')
+        col.separator()
+        col.prop(self, 'raas_blender_link', text='Blender Link')
+        col.prop(self, 'raas_blender_remote_path', text='Blender Remote Path')
+        col.separator()
+        col.prop(self, 'raas_scripts_installed', text='Scripts Installed')
+        col.prop(self, 'raas_blender_installed', text='Blender Installed')
+        body.label(text='Paths and link apply to all clusters; a cluster preset can set its own (Remote Paths)', icon='INFO')
 
         if not self.raas_scripts_installed or not self.raas_blender_installed:
-            boxG.label(text='Blender/Scripts are not installed', icon='ERROR')
-            boxG.operator(RAAS_OT_install_scripts.bl_idname,
-                            icon="CONSOLE", text="Install scripts and Blender on the cluster(s)")
+            row = body.row()
+            row.alert = True
+            row.label(text='Scripts and Blender are not installed (or set Installed after a manual installation)', icon='ERROR')
+            body.operator(RAAS_OT_install_scripts.bl_idname, icon='IMPORT',
+                          text="Install Scripts and Blender on the Clusters")
         else:
-            boxG.operator(RAAS_OT_install_scripts.bl_idname,
-                            icon="CONSOLE", text="Update scripts and Blender on the cluster(s)").update = True
+            body.operator(RAAS_OT_install_scripts.bl_idname, icon='FILE_REFRESH',
+                          text="Update Scripts and Blender on the Clusters").update = True
 
 def ctx_preferences():
     """Returns bpy.context.preferences."""
@@ -1154,6 +1220,7 @@ def register():
         legacy_secrets = {}
 
     bpy.utils.register_class(ClusterPresets)
+    bpy.utils.register_class(RAAS_UL_cluster_presets)
     bpy.utils.register_class(RaasPreferences)
     bpy.utils.register_class(RaasAuthValidate)
     bpy.utils.register_class(RAAS_OT_install_dependencies)
@@ -1187,6 +1254,7 @@ def unregister():
     """unregister."""
 
     bpy.utils.unregister_class(ClusterPresets)
+    bpy.utils.unregister_class(RAAS_UL_cluster_presets)
     bpy.utils.unregister_class(RaasAuthValidate)
     bpy.utils.unregister_class(RaasPreferences)
     bpy.utils.unregister_class(RAAS_OT_install_dependencies)

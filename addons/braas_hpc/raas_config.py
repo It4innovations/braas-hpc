@@ -171,9 +171,14 @@ Jupiter_partitions = [
 
 ## Partitions available on Lumi (partitions by node only)
 Lumi_partitions = [
-    ("standard-g", "standard-g (LUMI-G)", ""),  # Lumi-G
+    ("standard-g", "standard-g (LUMI-G)", ""),  # Lumi-G, whole nodes
+    ("small-g", "small-g (LUMI-G, shared nodes)", ""),  # Lumi-G, 1 GPU of a node
+    # not dev-g: its QoS allows one submitted job per user, a job here is 3 Slurm jobs
     ("standard", "standard (LUMI-C)", "")  # Lumi-C
 ]
+
+## LUMI-G partitions with shared nodes: jobs there request their CPUs (-c)
+LUMI_SHARED_GPU_PARTITIONS = ('small-g',)
 
 ## Partitions available on Leonardo
 Leonardo_partitions = [
@@ -656,6 +661,11 @@ def GetDAJobSpecialFlags(context, ClusterId, CommandTemplateId, pid_queue):
 
     if context.scene.raas_blender_job_info_new.cluster_type == 'MARENOSTRUM5ACC' or context.scene.raas_blender_job_info_new.cluster_type == 'MARENOSTRUM5GPP':
         custom_flags += ' -q ' + pid_queue  # fix QoS
+
+    # LUMI-G shared nodes (small-g): a job gets 1 CPU by default (standard-g:
+    # the whole node); with its GPU it gets the CPUs of one GCD (7 of 56)
+    if ClusterId == 3 and pid_queue in LUMI_SHARED_GPU_PARTITIONS and CommandTemplateId in [34, 36, 37]:
+        custom_flags += ' -c 7'
 
     if ClusterId in [7]: # POLARIS (the working directory is on /grand)
         custom_flags += ' -l filesystems=home:grand:eagle '
