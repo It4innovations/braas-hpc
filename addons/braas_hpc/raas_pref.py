@@ -358,11 +358,15 @@ class RAAS_OT_install_scripts(Operator):
         prefs = preferences()
         functions = context.scene.raas_config_functions
 
-        # First enabled preset of each cluster
+        # Every enabled preset with its own cluster, user or install paths (presets that differ
+        # only in project, partition etc. share one installation)
         presets = {}
         for p in prefs.cluster_presets:
-            if p.is_enabled and p.cluster_name not in presets:
-                presets[p.cluster_name] = p
+            if not p.is_enabled:
+                continue
+            key = (p.cluster_name, p.raas_da_username, scripts_path_for_preset(p, prefs),
+                   blender_path_for_preset(p, prefs), blender_link_for_preset(p, prefs))
+            presets.setdefault(key, p)
 
         if not presets:
             self.report({'ERROR'}, "No enabled cluster preset")
@@ -375,27 +379,30 @@ class RAAS_OT_install_scripts(Operator):
         install_scripts = self.update or not prefs.raas_scripts_installed
         install_blender = self.update or not prefs.raas_blender_installed
 
-        for cluster_name, p in presets.items():
+        for p in presets.values():
+            cluster_name = p.cluster_name
+            scripts_path = scripts_path_for_preset(p, prefs)
+            blender_path = blender_path_for_preset(p, prefs)
             try:
                 server = functions.call_get_server_from_type(cluster_name)
 
                 if install_scripts:
-                    # git clone into raas_scripts_remote_path
-                    self.report({'INFO'}, "Install scripts on '%s'" % cluster_name)
-                    cmd = functions.call_get_git_addon_command(prefs.raas_scripts_repository, prefs.raas_scripts_repository_branch, prefs.raas_scripts_remote_path)
+                    # git clone into the scripts remote path of the preset
+                    self.report({'INFO'}, "Install scripts on '%s' into %s" % (cluster_name, scripts_path))
+                    cmd = functions.call_get_git_addon_command(prefs.raas_scripts_repository, prefs.raas_scripts_repository_branch, scripts_path)
                     if len(cmd) > 0:
                         raas_connection.ssh_command_sync(server, cmd, p)
 
                 if install_blender:
-                    # Download and unpack Blender into raas_blender_remote_path
-                    self.report({'INFO'}, "Install Blender on '%s'" % cluster_name)
+                    # Download and unpack Blender into the Blender remote path of the preset
+                    self.report({'INFO'}, "Install Blender on '%s' into %s" % (cluster_name, blender_path))
                     blender_link = blender_link_for_preset(p, prefs)
-                    cmd = functions.call_get_blender_install_command(p, blender_link, prefs.raas_blender_remote_path)
+                    cmd = functions.call_get_blender_install_command(p, blender_link, blender_path)
                     if len(cmd) > 0:
                         raas_connection.ssh_command_sync(server, cmd, p)
 
                     # Cluster-specific patches (if any)
-                    cmd = functions.call_get_blender_patch_command(p, blender_link, prefs.raas_blender_remote_path)
+                    cmd = functions.call_get_blender_patch_command(p, blender_link, blender_path)
                     if len(cmd) > 0:
                         self.report({'INFO'}, "Apply patches on '%s'" % cluster_name)
                         raas_connection.ssh_command_sync(server, cmd, p)
@@ -414,7 +421,7 @@ class RAAS_OT_install_scripts(Operator):
         if install_blender:
             prefs.raas_blender_installed = True
 
-        self.report({'INFO'}, "'%s' finished (%s)" % (self.bl_label, ', '.join(presets.keys())))
+        self.report({'INFO'}, "'%s' finished (%s)" % (self.bl_label, ', '.join(sorted({p.cluster_name for p in presets.values()}))))
         return {"FINISHED"}
 
 ##################################################################
@@ -516,6 +523,30 @@ def blender_link_for_preset(preset, prefs):
     return link or prefs.raas_blender_link
 
 
+def scripts_path_for_preset(preset, prefs=None):
+    """Remote path of the scripts for a cluster preset: its own path, else the common one."""
+    prefs = prefs or preferences()
+    path = (getattr(preset, 'raas_scripts_remote_path', '') or '').strip() if preset is not None else ''
+    return path or prefs.raas_scripts_remote_path
+
+
+def blender_path_for_preset(preset, prefs=None):
+    """Remote path of Blender for a cluster preset: its own path, else the common one."""
+    prefs = prefs or preferences()
+    path = (getattr(preset, 'raas_blender_remote_path', '') or '').strip() if preset is not None else ''
+    return path or prefs.raas_blender_remote_path
+
+
+def current_preset(context=None):
+    """The cluster preset selected in the scene (None if there is none)."""
+    context = context or bpy.context
+    prefs = preferences()
+    index = getattr(context.scene, 'raas_cluster_presets_index', -1)
+    if 0 <= index < len(prefs.cluster_presets):
+        return prefs.cluster_presets[index]
+    return None
+
+
 class ClusterPresets(bpy.types.PropertyGroup):
     """
         A property group of cluster presets. Each presets has the following properties:
@@ -595,6 +626,20 @@ class ClusterPresets(bpy.types.PropertyGroup):
         default=''
     ) # type: ignore
 
+    raas_scripts_remote_path: StringProperty(
+        name='Scripts Remote Path',
+        description='Optional path of the scripts on this cluster (the last directory name has to contain braas-hpc). '
+                    'Empty: the scripts remote path of "Install scripts and Blender" is used',
+        default=''
+    ) # type: ignore
+
+    raas_blender_remote_path: StringProperty(
+        name='Blender Remote Path',
+        description='Optional path of Blender on this cluster (the last directory name has to contain blender). '
+                    'Empty: the Blender remote path of "Install scripts and Blender" is used',
+        default=''
+    ) # type: ignore
+
     # Persistent random ID of the preset; key of its in-memory secrets.
     secret_id: StringProperty(
         default='',
@@ -611,24 +656,36 @@ class RAAS_OT_find_working_dir(Operator):
     bl_description = ("Find")
 
     def execute(self, context):
-        try:
-            # Get the cluster presets
-            addonprefs = preferences()
-            for preset in addonprefs.cluster_presets:
-                if not preferences().check_valid_settings(preset, type='PROJECT_DIR'):
-                    return {"CANCELLED"}
+        # Only presets with a project and an empty Dir are looked up; a Dir set
+        # by hand is kept. One failing preset does not stop the others.
+        addonprefs = preferences()
+        found, kept, failed = [], [], []
+        for preset in addonprefs.cluster_presets:
+            if preset.allocation_name == "":
+                continue
+            if len(preset.working_dir) != 0:
+                kept.append(preset.cluster_name)
+                continue
+            if not addonprefs.check_valid_settings(preset, type='PROJECT_DIR'):
+                failed.append(preset.cluster_name)
+                continue
+            try:
+                context.scene.raas_config_functions.call_set_pid_dir(preset)  # sets the working_dir in the preset
+                found.append(preset.cluster_name)
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                failed.append(preset.cluster_name)
+                self.report({'ERROR'}, "%s: %s" % (preset.cluster_name, e))
 
-                if preset.allocation_name != "" and len(preset.working_dir) == 0:
-                    context.scene.raas_config_functions.call_set_pid_dir(preset)  # sets the working_dir in the preset
-
-        except Exception as e:
-            import traceback
-            traceback.print_exc()
-
-            self.report({'ERROR'}, "Problem with %s: %s: %s" %
-                        (self.bl_label, e.__class__, e))
-
-        self.report({'INFO'}, "'%s' finished" % (self.bl_label))
+        msg = "'%s' finished" % self.bl_label
+        if found:
+            msg += "; found: " + ", ".join(found)
+        if kept:
+            msg += "; Dir already set (clear it to find it again): " + ", ".join(kept)
+        if failed:
+            msg += "; failed: " + ", ".join(failed)
+        self.report({'WARNING'} if failed else {'INFO'}, msg)
         return {"FINISHED"}
 
 
@@ -819,9 +876,9 @@ class RaasPreferences(AddonPreferences):
                 message='Scripts are not installed', icon='ERROR')
             return False
 
-        if not raas_connection.valid_remote_install_path(self.raas_scripts_remote_path, 'braas-hpc'):
+        if type != 'PROJECT_DIR' and not raas_connection.valid_remote_install_path(scripts_path_for_preset(cl, self), 'braas-hpc'):
             show_message_box(
-                message='Scripts remote path is not valid (e.g. ~/braas-hpc; the last directory has to start with braas-hpc)', icon='ERROR')
+                message='Scripts remote path of %s is not valid (e.g. ~/braas-hpc; the last directory name has to contain braas-hpc)' % cl.cluster_name, icon='ERROR')
             return False
 
         if len(self.raas_scripts_repository) == 0 or len(self.raas_scripts_repository_branch) == 0:
@@ -834,9 +891,9 @@ class RaasPreferences(AddonPreferences):
                 message='Blender is not installed', icon='ERROR')
             return False
 
-        if not raas_connection.valid_remote_install_path(self.raas_blender_remote_path, 'blender'):
+        if type != 'PROJECT_DIR' and not raas_connection.valid_remote_install_path(blender_path_for_preset(cl, self), 'blender'):
             show_message_box(
-                message='Blender remote path is not valid (e.g. ~/blender; the last directory has to start with blender)', icon='ERROR')
+                message='Blender remote path of %s is not valid (e.g. ~/blender; the last directory name has to contain blender)' % cl.cluster_name, icon='ERROR')
             return False
 
         if len(self.raas_blender_link) == 0:
@@ -943,6 +1000,8 @@ class RaasPreferences(AddonPreferences):
             pid_box = raas_pid.column(align=True)
             pid_box.prop(preset, "raas_ssh_library")
             pid_box.prop(preset, "raas_blender_link", text='Blender Link (optional)')
+            pid_box.prop(preset, "raas_scripts_remote_path", text='Scripts Remote Path (optional)')
+            pid_box.prop(preset, "raas_blender_remote_path", text='Blender Remote Path (optional)')
 
             code_name = raas_config.two_factor_prompt(preset.cluster_name)
             if code_name:
@@ -1011,6 +1070,7 @@ class RaasPreferences(AddonPreferences):
         rep_box = rep_box1.row(align=True)
         rep_box.prop(self, 'raas_scripts_repository_branch', text='')
 
+        boxG.label(text='Remote paths and Blender link apply to all clusters; a cluster preset can set its own', icon='INFO')
         rep_split = boxG.split(**factor(0.25), align=True)
         rep_split.label(text='Scripts remote path:')
         rep_box1 = rep_split.row(align=True)

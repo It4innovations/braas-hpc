@@ -505,10 +505,13 @@ class RAAS_PASSWORD_OT_input(bpy.types.Operator):
             box.prop(self, 'password', text='')
             return
 
-        box1 = box.split(**raas_pref.factor(0.25), align=True)
-        box1.label(text='Password:')
-        box1_row = box1.row(align=True)
-        box1_row.prop(self, 'password', text='')
+        # Password login: the password. Key login: the passphrase of the key, only when it is
+        # encrypted and the passphrase is not known yet (preset or entered before)
+        if not session or session.use_password or not session.check_password():
+            box1 = box.split(**raas_pref.factor(0.25), align=True)
+            box1.label(text='Password:' if not session or session.use_password else 'Key Passphrase:')
+            box1_row = box1.row(align=True)
+            box1_row.prop(self, 'password', text='')
 
         # Clusters with a mandatory one-time code name it (e.g. JUPITER: "JSC TOTP Verification code")
         code_name = raas_config.two_factor_prompt_for_server(session.server) if session else None
@@ -525,14 +528,18 @@ class RAAS_PASSWORD_OT_input(bpy.types.Operator):
         session = context.scene.raas_session
         client_type = session.ssh_client_type
 
+        # An empty field keeps the password / key passphrase of the preset (None), it must not
+        # replace it: an encrypted key could not be loaded then
+        password = self.password or None
+
         try:
             if client_type == 'PARAMIKO':
-                session.paramiko_create_session(self.password, self.password_2fa)
+                session.paramiko_create_session(password, self.password_2fa)
             elif client_type == 'ASYNCSSH':
                 # execute() runs from the UI, while the add-on event loop is idle:
                 # run the connection coroutine on it (never block a running loop).
                 raas_connection.run_coroutine_sync(
-                    lambda: session.asyncssh_create_session(self.password, self.password_2fa))
+                    lambda: session.asyncssh_create_session(password, self.password_2fa))
         except Exception as e:
             self.report({'ERROR'}, str(e))
             return {'CANCELLED'}

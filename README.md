@@ -121,6 +121,7 @@ BRaaS-HPC add-on properties can be set in ***Blender Preferences*** menu, see fi
    - **Private Key Password**: Passphrase for your private key (or **Password** when **Use Password** is checked)
    - **Use 2FA**: ask for a one-time code at each new connection (always on for JUPITER, Polaris and Aurora, see [Two-Factor Authentication and One-Time Passcodes](#two-factor-authentication-and-one-time-passcodes))
    - **Blender Link (optional)**: download link of the Blender build for this cluster; empty uses the common **Link (Blender)**. Needed for clusters with another CPU architecture, e.g. JUPITER (Linux ARM64 build)
+   - **Scripts Remote Path (optional)** and **Blender Remote Path (optional)**: install paths for this cluster; empty uses the common **Scripts remote path** and **Blender remote path** (see [Install Scripts on Clusters](#install-scripts-on-clusters)). Use them when the clusters need different paths, e.g. a project directory instead of the home directory
 
    Passwords and key passphrases are kept in memory only until Blender is closed; they are never saved in the Blender preferences (`userpref.blend`). Leave them empty to be asked in a dialog at the first connection. Passwords saved by older versions of the add-on are removed from the preferences automatically.
 
@@ -138,7 +139,9 @@ BRaaS-HPC add-on properties can be set in ***Blender Preferences*** menu, see fi
 
 1. Click the **Find Working Dirs** button to automatically discover your project directories on configured clusters
 
-2. This will populate the **Working Dir** field for each enabled cluster preset
+2. This fills the **Dir** field of each cluster preset that has a **Project** and an empty **Dir**. A **Dir** that is already set is kept; clear it to find it again. You can also enter **Dir** by hand.
+
+3. On some clusters (e.g. JUPITER, Vista, Frontera and the IT4I clusters) the directory is read on the cluster, so the button logs in to the cluster. A preset that fails does not stop the others; the message lists the found and failed clusters.
 
 #### Install Scripts on Clusters
 
@@ -147,7 +150,8 @@ BRaaS-HPC add-on properties can be set in ***Blender Preferences*** menu, see fi
    - Branch: `main`
 
 2. Set **Scripts remote path**: directory on the cluster where the scripts repository is cloned
-   - Default: `~/braas-hpc` (a plain `~/...` or absolute path whose last directory starts with `braas-hpc`; the directory is replaced on (re)installation)
+   - Default: `~/braas-hpc` (a plain `~/...` or absolute path whose last directory name contains `braas-hpc`, e.g. `~/apps/braas-hpc` or `/path/to/my-braas-hpc`; the directory is replaced on (re)installation)
+   - A cluster preset can set its own **Scripts Remote Path (optional)**
 
 3. Set the **Link (Blender)** to the Blender version to use on the cluster:
    - Default: `https://ftp.nluug.nl/pub/graphics/blender/release/Blender5.2/blender-5.2.5-linux-x64.tar.xz`
@@ -155,9 +159,10 @@ BRaaS-HPC add-on properties can be set in ***Blender Preferences*** menu, see fi
    - A cluster preset can override it with its own **Blender Link (optional)**, e.g. a Linux ARM64 build of the same Blender version for JUPITER.
 
 4. Set **Blender remote path**: directory on the cluster where Blender is installed
-   - Default: `~/blender` (a plain `~/...` or absolute path whose last directory starts with `blender`; the directory is replaced on (re)installation)
+   - Default: `~/blender` (a plain `~/...` or absolute path whose last directory name contains `blender`, e.g. `~/apps/blender-5.2` or `/path/to/my-blender`; the directory is replaced on (re)installation)
+   - A cluster preset can set its own **Blender Remote Path (optional)**
 
-5. Click **Install scripts and Blender on the cluster(s)** button. The scripts and Blender are installed on every cluster that has an enabled preset (the first enabled preset of each cluster is used for the connection). The new version is downloaded into a temporary directory first, so a failed download keeps the existing installation.
+5. Click **Install scripts and Blender on the cluster(s)** button. The scripts and Blender are installed on every cluster that has an enabled preset (presets that differ only in project or partition share one installation; presets with their own install paths, user or Blender link are installed separately). The new version is downloaded into a temporary directory first, so a failed download keeps the existing installation.
 
 6. After a successful installation on all clusters, **Scripts already installed** and **Blender already installed** are checked automatically. If you installed the scripts or Blender manually, check these boxes yourself. When both are checked, the button changes to **Update scripts and Blender on the cluster(s)**, which reinstalls both on all enabled clusters.
 
@@ -195,7 +200,7 @@ Some clusters ask for a one-time code at every login. The add-on asks for it in 
 
 #### Cluster Notes
 
-- **JUPITER** (Jülich Supercomputing Centre): the compute nodes are ARM (aarch64). Set the preset's **Blender Link (optional)** to a Linux ARM64 build of the same Blender version (the preferences show an error while it is empty). The job scripts are in `scripts/jupiter-slurm`, the partitions are `booster` and `develbooster`, and the working directory is `/p/scratch/<allocation>/<user>`. Check the modules and partitions with `ml avail` and `sinfo` on JUPITER before production use.
+- **JUPITER** (Jülich Supercomputing Centre): the compute nodes are ARM (aarch64). Set the preset's **Blender Link (optional)** to a Linux ARM64 build of the same Blender version (the preferences show an error while it is empty). The job scripts are in `scripts/jupiter-slurm`, the partitions are `booster` and `develbooster`, and **Find Working Dirs** sets the working directory to `<scratch directory of the project>/<user>` (read on JUPITER from `$SCRATCH_<project>` or `jutil`). Check the modules and partitions with `ml avail` and `sinfo` on JUPITER before production use.
 - **Barbora NG**: job scripts in `scripts/barborang-slurm`; the partitions are those of Barbora.
 - **Polaris, Aurora**: PBS clusters, login with the MobilePASS+ passcode (see above).
 - The add-on installs the scripts on the cluster with `git clone` of **Git Repository (Scripts)**; new cluster scripts are available there only after they are pushed to that repository (branch).

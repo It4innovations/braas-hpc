@@ -78,7 +78,8 @@ def shell_quote_path(path) -> str:
 
 def valid_remote_install_path(path, name):
     """Check a remote install directory: a plain path ('~/...' or absolute) whose
-    last component starts with ``name`` (e.g. ~/braas-hpc, ~/apps/blender-5.2).
+    last component contains ``name`` (e.g. ~/braas-hpc, ~/apps/blender-5.2,
+    /path/to/my-blender).
 
     The install commands delete and recreate this directory, so it must never
     be the home directory or contain shell special characters.
@@ -86,7 +87,7 @@ def valid_remote_install_path(path, name):
     if not re.fullmatch(r'(~|)(/[A-Za-z0-9_.+-]+)+', path):
         return False
     last = path.rstrip('/').rsplit('/', 1)[-1]
-    return last.startswith(name) and '..' not in path.split('/')
+    return name in last.lower() and '..' not in path.split('/')
 
 # Remote paths passed to the system scp ('host:path') cannot be quoted reliably
 # (OpenSSH 9+ uses SFTP and takes the path literally, older scp passes it to the
@@ -186,6 +187,9 @@ def paramiko_load_private_key(key_file, passphrase=None):
 
     passphrase = passphrase or None
     if hasattr(paramiko.PKey, 'from_path'):  # Paramiko >= 3.2
+        # from_path() needs the passphrase as bytes (a str raises "password must be bytes")
+        if isinstance(passphrase, str):
+            passphrase = passphrase.encode('utf-8')
         return paramiko.PKey.from_path(key_file, passphrase)
 
     # Older Paramiko: try the key classes one by one
@@ -232,16 +236,26 @@ def _system_ssh_options(use_password_2fa):
     return ['-o', 'BatchMode=yes'] if use_password_2fa else []
 
 
+# Windows OpenSSH fails on the connection to some servers (e.g. JSC JUPITER) with "Corrupted MAC on
+# input" before the login, with the default MAC/cipher algorithms. It is not a login problem.
+SYSTEM_SSH_MAC_HINT = ("the ssh client failed on the encrypted connection (\"Corrupted MAC on input\", a known "
+                       "problem of Windows OpenSSH with some servers, before the login). Select the SSH Library "
+                       "Paramiko or AsyncSSH in the cluster preset, or set other algorithms for the host in "
+                       "~/.ssh/config, e.g. \"MACs hmac-sha2-512,hmac-sha2-256\" or \"Ciphers aes256-gcm@openssh.com\"")
+
+
 def _system_ssh_error(message, cmd, options, stderr=b''):
     """Exception for a failed system ssh call (with the 2FA hint in batch mode).
 
     The last stderr line of ssh (e.g. 'Permission denied (...)') is part of the message.
     """
     reason = ''
-    if stderr:
-        lines = [l.strip() for l in stderr.decode(errors='replace').splitlines() if l.strip()]
-        if lines:
-            reason = ' (%s)' % lines[-1]
+    text = stderr.decode(errors='replace') if stderr else ''
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    if lines:
+        reason = ' (%s)' % lines[-1]
+    if 'corrupted mac' in text.lower() or 'message authentication code incorrect' in text.lower():
+        return Exception("%s%s: %s" % (message, reason, SYSTEM_SSH_MAC_HINT))
     if 'BatchMode=yes' in options:
         return Exception("%s%s: %s" % (message, reason, SYSTEM_SSH_2FA_HINT))
     return Exception("%s%s: %s" % (message, reason, cmd))

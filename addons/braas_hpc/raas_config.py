@@ -39,6 +39,7 @@ instance of which is stored on the scene as ``scene.raas_config_functions``
 so other modules can call the configuration indirectly.
 """
 
+import re
 import bpy
 
 # Cluster identifier -> human readable name.
@@ -673,7 +674,7 @@ def GetDAJobSpecialFlags(context, ClusterId, CommandTemplateId, pid_queue):
 def _check_install_path(path, name):
     """Safety check of an install directory that is removed with "rm -rf"."""
     if not raas_connection.valid_remote_install_path(path, name):
-        raise Exception("Invalid remote path %r: use e.g. ~/%s (the last directory has to start with '%s')" % (path, name, name))
+        raise Exception("Invalid remote path %r: use e.g. ~/%s (the last directory name has to contain '%s')" % (path, name, name))
 
 
 def GetGitAddonCommand(repository, branch, braas_hpc_remote_path):
@@ -732,6 +733,28 @@ def GetCurrentPidInfo(context, preferences):
     return name, queue, dir
 
 
+def _jsc_scratch_dir(preset):
+    """Ask a JSC cluster for the scratch directory of the preset's project."""
+    project = preset.allocation_name.strip()
+    if not re.fullmatch(r'[A-Za-z0-9_]+', project):
+        raise Exception("Invalid project name %r" % project)
+    script = (
+        'v=SCRATCH_%(p)s; d="${!v}"; '
+        'if [ -z "$d" ] && command -v jutil >/dev/null 2>&1; then '
+        'd=$(jutil project dataexport -p %(p)s 2>/dev/null | sed -n "s/^export SCRATCH_[A-Za-z0-9_]*=//p" | head -n 1); '
+        'fi; echo "BRAAS_DIR=$d"' % {'p': project})
+    server = GetServerFromType(preset.cluster_name.upper())
+    res = raas_connection.ssh_command_sync(server, 'bash -lc ' + raas_connection.shell_quote(script), preset) or ''
+    for line in reversed(res.splitlines()):
+        if line.startswith('BRAAS_DIR='):
+            d = line[len('BRAAS_DIR='):].strip().strip('"\'').rstrip('/')
+            if d.startswith('/'):
+                return d
+            break
+    raise Exception("The scratch directory of project %s was not found on %s: set Dir in the preset manually"
+                    % (project, preset.cluster_name))
+
+
 def SetPidDir(preset):
     """Fill preset.working_dir with the project/scratch directory of the cluster.
 
@@ -745,8 +768,9 @@ def SetPidDir(preset):
     elif preset.cluster_name == "MARENOSTRUM5GPP" or preset.cluster_name == "MARENOSTRUM5ACC" or preset.cluster_name == "MARENOSTRUM5DATA": # ugly but the code needs redesign
         preset.working_dir = "/gpfs/scratch/" + preset.allocation_name.lower() + "/" + preset.raas_da_username
     elif preset.cluster_name == "JUPITER":
-        # JSC: project scratch file system ($SCRATCH of the project), one directory per user
-        preset.working_dir = "/p/scratch/" + preset.allocation_name + "/" + preset.raas_da_username
+        # JSC: the scratch directory of the project ($SCRATCH_<project> in the
+        # login environment, or "jutil project dataexport"), one directory per user
+        preset.working_dir = _jsc_scratch_dir(preset) + "/" + preset.raas_da_username
     elif preset.cluster_name == "POLARIS": # ugly but the code needs redesign
         preset.working_dir = "/grand/" + preset.allocation_name.lower() + "/" + preset.raas_da_username
     elif preset.cluster_name == "AURORA": # ugly but the code needs redesign

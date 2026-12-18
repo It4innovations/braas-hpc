@@ -167,7 +167,7 @@ async def CreateJobTask3Dep(context,
 
     blender_param = raas_connection.convert_path_to_linux(blender_job_info_new.blendfile)
     blender_version = raas_config.GetBlenderClusterVersion()
-    blender_remote_path = raas_pref.preferences().raas_blender_remote_path
+    blender_remote_path = raas_pref.blender_path_for_preset(preset, pref)
 
     # job_walltime is entered in minutes, the specification uses seconds.
     job_walltime = blender_job_info_new.job_walltime * 60
@@ -481,7 +481,7 @@ async def CreateJobTask1Dep(context,
 
     blender_param = raas_connection.convert_path_to_linux(blender_job_info_new.blendfile)
     blender_version = raas_config.GetBlenderClusterVersion()
-    blender_remote_path = raas_pref.preferences().raas_blender_remote_path
+    blender_remote_path = raas_pref.blender_path_for_preset(preset, pref)
 
     # job_walltime is entered in minutes, the specification uses seconds.
     job_walltime = blender_job_info_new.job_walltime * 60
@@ -651,12 +651,13 @@ def CmdCreatePBSJob(context):
     cluster_id = job['ClusterId']
 
     pref = raas_pref.preferences()
+    preset = raas_pref.current_preset(context)  # remote paths of the cluster preset
 
     cmd = ''
     task_id = 0
     for task in tasks:
         command_template_id = task['CommandTemplateId']
-        cores, script = context.scene.raas_config_functions.call_get_da_queue_script(cluster_id, command_template_id, pref.raas_scripts_remote_path)
+        cores, script = context.scene.raas_config_functions.call_get_da_queue_script(cluster_id, command_template_id, raas_pref.scripts_path_for_preset(preset, pref))
         pid_name, pid_queue, pid_dir = context.scene.raas_config_functions.call_get_current_pid_info(context, raas_pref.preferences())
 
         file = task['TemplateParameterValues'][0]['ParameterValue']
@@ -732,12 +733,13 @@ def CmdCreateSLURMJob(context):
     cluster_id = job['ClusterId']
 
     pref = raas_pref.preferences()
+    preset = raas_pref.current_preset(context)  # remote paths of the cluster preset
 
     cmd = ''
     task_id = 0
     for task in tasks:
         command_template_id = task['CommandTemplateId']
-        cores, script = context.scene.raas_config_functions.call_get_da_queue_script(cluster_id, command_template_id, pref.raas_scripts_remote_path)
+        cores, script = context.scene.raas_config_functions.call_get_da_queue_script(cluster_id, command_template_id, raas_pref.scripts_path_for_preset(preset, pref))
         pid_name, pid_queue, pid_dir = context.scene.raas_config_functions.call_get_current_pid_info(context, raas_pref.preferences())
 
         file = task['TemplateParameterValues'][0]['ParameterValue']
